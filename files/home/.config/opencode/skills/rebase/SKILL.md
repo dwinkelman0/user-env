@@ -10,6 +10,7 @@ description: Safe git rebase workflow. Load when rebasing, resolving rebase conf
 - Confirm the explicit rebase target and the exact commit stack before starting; do not start until both are stated.
 - Confirm the remote already has all local changes (pushed / backed up) before starting; abort if not — the remote is the recovery point, not a local branch or tag backup.
 - Start from a clean tree (`git status --porcelain` empty: stash or commit first, no autostash reliance) with the target freshly fetched; do not fetch or retarget mid-rebase.
+- Run `scripts/check-prereqs.sh <target>` at the gate and proceed only on exit 0; abort on any reported reason.
 
 OK — `git log --oneline origin/main..HEAD` shows 3 intended commits, remote has them, tree is clean, then `git rebase origin/main`.
 
@@ -30,6 +31,7 @@ Not OK — running tests at every stopped commit, deep-verifying intent per comm
 ## Finish
 
 - Verify final log shape (accounting for fixup/squash/drops) and confirm the tip-vs-recovery diff contains only the new base plus intended reshaping, then run the full test suite once.
+- Run `scripts/check-finish.sh <target> <pre-rebase-sha>` at the gate and proceed only on exit 0; abort on any reported reason.
 - On regression after finish, assume deterministic failures by default and bisect the rebased stack to find the culprit commit; bisect does not apply to flaky tests — reproduce twice at tip first.
 - Publish a rewritten branch with lease-based force-push only, never on shared branches.
 
