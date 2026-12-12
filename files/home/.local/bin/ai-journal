@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Append condensed AI-assistant conversation history to one central JSONL file.
+
+Each journal line is one message:
+    {"ts", "harness", "session", "cwd", "role", "text"}
+where role is user | assistant | tool_call | tool_result | note.
+User and assistant text is kept whole. Tool calls and results are
+squashed to one line and truncated.
+
+Usage:
+    ai-journal claude-hook
+        Claude Code hook (Stop / SessionEnd). Reads the hook JSON on stdin and
+        journals any transcript lines it has not journaled yet.
+    ai-journal append [--harness NAME] [--session ID] [--cwd DIR]
+        Generic adapter for any other tool. Reads stdin as JSONL records
+        ({"role": ..., "text": ...}, other fields optional) or, if a line is
+        not JSON, as a plain-text note.
+
+Journal path: $AI_JOURNAL, default ~/.local/share/ai-journal/journal.jsonl.
+The script only ever appends. Hook mode never fails the harness: errors go to
+~/.local/state/ai-journal/errors.log and the exit code is 0.
+"""
+
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import sys
+import traceback
+
+HOME = os.path.expanduser("~")
+JOURNAL = os.environ.get("AI_JOURNAL") or os.path.join(
+    HOME, ".local/share/ai-journal/journal.jsonl"
+)
+STATE_DIR = os.path.join(HOME, ".local/state/ai-journal")
+TOOL_CALL_MAX = 500
+TOOL_RESULT_MAX = 300
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def one_line(text, limit):
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def append_records(records):
+    """Append records to the journal with a single locked O_APPEND write."""
+    if not records:
+        return
+    os.makedirs(os.path.dirname(JOURNAL), exist_ok=True)
+    data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    fd = os.open(JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.write(fd, data.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+# --- Claude Code ------------------------------------------------------------
+
+def summarize_tool_input(name, inp):
+    if not isinstance(inp, dict):
+        return f"{name}: {inp}"
+    for key in ("command", "file_path", "pattern", "url", "query", "description", "prompt"):
+        if key in inp:
+            return f"{name}: {inp[key]}"
+    return f"{name}: {json.dumps(inp, ensure_ascii=False)}"
+
+
+def tool_result_text(content):
+    if isinstance(content, list):
+        return " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+    return content or ""
+
+
+def condense_claude_entry(entry):
+    """Yield (role, text) pairs for one Claude Code transcript line."""
+    if entry.get("type") not in ("user", "assistant"):
+        return
+    if entry.get("isSidechain") or entry.get("isMeta"):
+        return
+    msg = entry.get("message") or {}
+    content = msg.get("content")
+    role = entry["type"]
+    if isinstance(content, str):
+        if content.strip():
+            yield role, content
+        return
+    for part in content or []:
+        kind = part.get("type")
+        if kind == "text" and part.get("text", "").strip():
+            yield role, part["text"]
+        elif kind == "tool_use":
+            text = summarize_tool_input(part.get("name", "?"), part.get("input"))
+            yield "tool_call", one_line(text, TOOL_CALL_MAX)
+        elif kind == "tool_result":
+            text = tool_result_text(part.get("content"))
+            if part.get("is_error"):
+                text = "[error] " + text
+            yield "tool_result", one_line(text, TOOL_RESULT_MAX)
+        # thinking, images and other parts are skipped
+
+
+def claude_hook():
+    hook = json.load(sys.stdin)
+    path = hook.get("transcript_path")
+    if not path or not os.path.exists(path):
+        return
+    session = hook.get("session_id", "")
+
+    # Remember how far into each transcript we have journaled.
+    offsets_dir = os.path.join(STATE_DIR, "offsets")
+    os.makedirs(offsets_dir, exist_ok=True)
+    state = os.path.join(offsets_dir, hashlib.sha1(path.encode()).hexdigest())
+    lock_fd = os.open(state + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)  # Stop and SessionEnd may overlap
+        try:
+            with open(state) as f:
+                offset = int(f.read().strip() or 0)
+        except (FileNotFoundError, ValueError):
+            offset = 0
+        if offset > os.path.getsize(path):  # transcript was rewritten
+            offset = 0
+
+        records = []
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for raw in f:
+                if not raw.endswith(b"\n"):
+                    break  # partial line still being written; pick it up next time
+                offset += len(raw)
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                for role, text in condense_claude_entry(entry):
+                    records.append({
+                        "ts": entry.get("timestamp") or now_iso(),
+                        "harness": "claude-code",
+                        "session": session,
+                        "cwd": entry.get("cwd") or hook.get("cwd", ""),
+                        "role": role,
+                        "text": text,
+                    })
+
+        append_records(records)
+        with open(state, "w") as f:
+            f.write(str(offset))
+    finally:
+        os.close(lock_fd)
+
+
+# --- Generic ----------------------------------------------------------------
+
+def generic_append(args):
+    records = []
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                raise ValueError
+        except ValueError:
+            rec = {"role": "note", "text": line.rstrip("\n")}
+        records.append({
+            "ts": rec.get("ts") or now_iso(),
+            "harness": rec.get("harness") or args.harness,
+            "session": rec.get("session") or args.session,
+            "cwd": rec.get("cwd") or args.cwd,
+            "role": rec.get("role") or "note",
+            "text": rec.get("text", ""),
+        })
+    append_records(records)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("claude-hook")
+    ap = sub.add_parser("append")
+    ap.add_argument("--harness", default="manual")
+    ap.add_argument("--session", default="")
+    ap.add_argument("--cwd", default=os.getcwd())
+    args = parser.parse_args()
+
+    if args.cmd == "append":
+        generic_append(args)
+        return
+    try:
+        claude_hook()
+    except Exception:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, "errors.log"), "a") as f:
+            f.write(f"{now_iso()} {args.cmd}\n{traceback.format_exc()}\n")
+
+
+if __name__ == "__main__":
+    main()

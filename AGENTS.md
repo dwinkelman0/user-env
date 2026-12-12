@@ -17,6 +17,10 @@ Plugins are declared in `files/home/.config/opencode/opencode.json` under the `"
 
 The older `ocx` installer and the `kdco/worktree` plugin have been retired — `kdco/worktree` was V1-only and has no V2 port. The `~/.config/opencode/plugins/` directory may still contain legacy unmanaged files from before the migration; do not add new files there. Let `opencode.json` own plugin installation.
 
+### Conversation journal
+
+`files/home/.local/bin/ai-journal` appends condensed AI-assistant conversation history (one JSONL line per message: `ts`, `harness`, `session`, `cwd`, `role`, `text`) to `~/.local/share/ai-journal/journal.jsonl` (override with `$AI_JOURNAL`). Claude Code calls it through `Stop` and `SessionEnd` hooks in `~/.claude/settings.json` (`"$HOME/.local/bin/ai-journal" claude-hook`). That settings file is not managed by this repo, so add the hooks by hand on a new machine. Other tools can pipe JSONL or plain text into `ai-journal append --harness <name>`. There is no opencode adapter yet.
+
 ## Running
 
 ```bash
