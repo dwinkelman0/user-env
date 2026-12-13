@@ -1,24 +1,40 @@
 #!/usr/bin/env python3
-"""Append condensed AI-assistant conversation history to one central JSONL file.
+"""Capture the user's thoughts from AI-assistant sessions in one JSONL file.
+
+The goal is a contemporaneous record of what the user was thinking, not a
+faithful trace of the session. The user's messages are kept verbatim and
+written the moment they are sent; the assistant's replies are reduced to a
+line of context.
 
 Each journal line is one message:
     {"ts", "harness", "session", "cwd", "role", "text"}
-where role is user | assistant | tool_call | tool_result | note.
-User and assistant text is kept whole. Tool calls and results are
-squashed to one line and truncated.
+where role is:
+    user               the user's message, verbatim
+    assistant          a short assistant reply, verbatim (or the start of a
+                       long one whose summarization failed)
+    assistant_summary  a long assistant reply, reduced to a sentence or two
+                       by a cheap model
+    note               anything piped in through `append`
+Tool calls, tool results and thinking are left out.
 
 Usage:
+    ai-journal claude-prompt
+        Claude Code UserPromptSubmit hook. Journals the user's message at once.
     ai-journal claude-hook
-        Claude Code hook (Stop / SessionEnd). Reads the hook JSON on stdin and
-        journals any transcript lines it has not journaled yet.
+        Claude Code Stop / SessionEnd hook. Hands the hook JSON to a detached
+        background worker that journals the turn's assistant reply, so the
+        session never waits on summarization.
     ai-journal append [--harness NAME] [--session ID] [--cwd DIR]
         Generic adapter for any other tool. Reads stdin as JSONL records
         ({"role": ..., "text": ...}, other fields optional) or, if a line is
-        not JSON, as a plain-text note.
+        not JSON, as a plain-text note. Nothing is summarized.
 
-Journal path: $AI_JOURNAL, default ~/.local/share/ai-journal/journal.jsonl.
+Environment:
+    AI_JOURNAL        journal path (default ~/.local/share/ai-journal/journal.jsonl)
+    AI_JOURNAL_MODEL  model for `claude -p` summaries (default haiku)
+
 The script only ever appends. Hook mode never fails the harness: errors go to
-~/.local/state/ai-journal/errors.log and the exit code is 0.
+~/.local/state/ai-journal/errors.log.
 """
 
 import argparse
@@ -27,6 +43,7 @@ import fcntl
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import traceback
 
@@ -35,17 +52,33 @@ JOURNAL = os.environ.get("AI_JOURNAL") or os.path.join(
     HOME, ".local/share/ai-journal/journal.jsonl"
 )
 STATE_DIR = os.path.join(HOME, ".local/state/ai-journal")
-TOOL_CALL_MAX = 500
-TOOL_RESULT_MAX = 300
+MODEL = os.environ.get("AI_JOURNAL_MODEL") or "haiku"
+# The summarizer is itself a Claude Code session, which fires these same
+# hooks. This variable marks it so the hook ignores it instead of recursing.
+CHILD_ENV = "AI_JOURNAL_CHILD"
+SUMMARIZE_OVER = 300  # chars; shorter assistant replies are kept verbatim
+FALLBACK_CHARS = 300  # if summarizing fails, keep this much of the reply
+CONTEXT_CHARS = 2000  # how much of the user's message the summarizer sees
+SUMMARY_TIMEOUT = 120  # seconds
+
+SUMMARY_SYSTEM_PROMPT = """\
+You write one line of context for the user's personal journal. The journal
+records the user's own thoughts as they have them; the AI assistant's replies
+are only there so the user's next message makes sense when read back later.
+You get the user's message and the assistant's reply. In one or two short
+sentences, say what the reply concluded, found, did or proposed. Leave out
+detail, reasoning, caveats and formatting. Write in the assistant's voice
+(e.g. "Found X; suggests Y"), no preamble. Output only that line."""
 
 
 def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
 
 
-def one_line(text, limit):
-    text = " ".join(str(text).split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+def log_error(where):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "errors.log"), "a") as f:
+        f.write(f"{now_iso()} {where}\n{traceback.format_exc()}\n")
 
 
 def append_records(records):
@@ -62,22 +95,75 @@ def append_records(records):
         os.close(fd)
 
 
+# --- Summarization ----------------------------------------------------------
+
+def summarize(user_text, reply):
+    """Condense one assistant reply with `claude -p`. Returns None on failure."""
+    prompt = (
+        f"USER MESSAGE (context only):\n{user_text[:CONTEXT_CHARS]}\n\n"
+        f"ASSISTANT REPLY (condense this):\n{reply}"
+    )
+    result = subprocess.run(
+        [
+            "claude", "-p",
+            "--model", MODEL,
+            "--no-session-persistence",
+            "--tools", "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--system-prompt", SUMMARY_SYSTEM_PROMPT,
+        ],
+        input=prompt,
+        capture_output=True,
+        text=True,
+        timeout=SUMMARY_TIMEOUT,
+        env={**os.environ, CHILD_ENV: "1"},
+        cwd=HOME,  # keep the project's CLAUDE.md and settings out of it
+    )
+    summary = result.stdout.strip()
+    if result.returncode != 0 or not summary:
+        raise RuntimeError(f"claude -p exited {result.returncode}: {result.stderr.strip()[:500]}")
+    return summary
+
+
+def condense_turns(records, keep_user):
+    """Turn transcript records into one assistant entry per turn.
+
+    With keep_user false, user records only provide context: the
+    UserPromptSubmit hook has already journaled them when they were sent.
+    """
+    out = []
+    pending = []  # assistant records since the last user message
+    last_user = ""
+
+    def flush():
+        if not pending:
+            return
+        rec = dict(pending[-1])
+        rec["text"] = "\n\n".join(r["text"] for r in pending)
+        if len(rec["text"]) > SUMMARIZE_OVER:
+            try:
+                rec["text"] = summarize(last_user, rec["text"])
+                rec["role"] = "assistant_summary"
+            except Exception:
+                log_error("summarize (kept start of reply)")
+                rec["text"] = rec["text"][:FALLBACK_CHARS] + "…"
+        out.append(rec)
+        pending.clear()
+
+    for rec in records:
+        if rec["role"] == "assistant":
+            pending.append(rec)
+        else:
+            flush()
+            last_user = rec["text"]
+            if keep_user and not rec["text"].startswith("[Request interrupted"):
+                out.append(rec)
+    flush()
+    return out
+
+
 # --- Claude Code ------------------------------------------------------------
-
-def summarize_tool_input(name, inp):
-    if not isinstance(inp, dict):
-        return f"{name}: {inp}"
-    for key in ("command", "file_path", "pattern", "url", "query", "description", "prompt"):
-        if key in inp:
-            return f"{name}: {inp[key]}"
-    return f"{name}: {json.dumps(inp, ensure_ascii=False)}"
-
-
-def tool_result_text(content):
-    if isinstance(content, list):
-        return " ".join(c.get("text", "") for c in content if isinstance(c, dict))
-    return content or ""
-
 
 def condense_claude_entry(entry):
     """Yield (role, text) pairs for one Claude Code transcript line."""
@@ -93,22 +179,54 @@ def condense_claude_entry(entry):
             yield role, content
         return
     for part in content or []:
-        kind = part.get("type")
-        if kind == "text" and part.get("text", "").strip():
+        if part.get("type") == "text" and part.get("text", "").strip():
             yield role, part["text"]
-        elif kind == "tool_use":
-            text = summarize_tool_input(part.get("name", "?"), part.get("input"))
-            yield "tool_call", one_line(text, TOOL_CALL_MAX)
-        elif kind == "tool_result":
-            text = tool_result_text(part.get("content"))
-            if part.get("is_error"):
-                text = "[error] " + text
-            yield "tool_result", one_line(text, TOOL_RESULT_MAX)
-        # thinking, images and other parts are skipped
+        # tool calls, tool results, thinking and images are skipped
+
+
+def claude_prompt():
+    """UserPromptSubmit hook: journal the user's message the moment it is sent.
+
+    Must print nothing: this hook's stdout is added to Claude's context.
+    """
+    if os.environ.get(CHILD_ENV):
+        return
+    hook = json.load(sys.stdin)
+    prompt = hook.get("prompt") or ""
+    if not prompt.strip():
+        return
+    # Tell the worker this session's user messages are handled here. Sessions
+    # started before this hook existed have no marker, so the worker keeps
+    # taking their user messages from the transcript instead.
+    marker_dir = os.path.join(STATE_DIR, "prompt-hook-sessions")
+    os.makedirs(marker_dir, exist_ok=True)
+    open(os.path.join(marker_dir, hook.get("session_id") or "unknown"), "a").close()
+    append_records([{
+        "ts": now_iso(),
+        "harness": "claude-code",
+        "session": hook.get("session_id", ""),
+        "cwd": hook.get("cwd", ""),
+        "role": "user",
+        "text": prompt,
+    }])
 
 
 def claude_hook():
-    hook = json.load(sys.stdin)
+    """Stop/SessionEnd hook: hand the payload to a detached worker and return."""
+    if os.environ.get(CHILD_ENV):
+        return
+    payload = sys.stdin.read()
+    subprocess.Popen(
+        [sys.executable, os.path.realpath(__file__), "claude-worker", payload],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,  # survive the Claude Code session exiting
+    )
+
+
+def claude_worker(payload):
+    hook = json.loads(payload)
     path = hook.get("transcript_path")
     if not path or not os.path.exists(path):
         return
@@ -120,7 +238,7 @@ def claude_hook():
     state = os.path.join(offsets_dir, hashlib.sha1(path.encode()).hexdigest())
     lock_fd = os.open(state + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)  # Stop and SessionEnd may overlap
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)  # workers for one transcript run in turn
         try:
             with open(state) as f:
                 offset = int(f.read().strip() or 0)
@@ -150,7 +268,8 @@ def claude_hook():
                         "text": text,
                     })
 
-        append_records(records)
+        marker = os.path.join(STATE_DIR, "prompt-hook-sessions", session)
+        append_records(condense_turns(records, keep_user=not os.path.exists(marker)))
         with open(state, "w") as f:
             f.write(str(offset))
     finally:
@@ -184,7 +303,10 @@ def generic_append(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("claude-prompt")
     sub.add_parser("claude-hook")
+    wp = sub.add_parser("claude-worker")
+    wp.add_argument("payload")
     ap = sub.add_parser("append")
     ap.add_argument("--harness", default="manual")
     ap.add_argument("--session", default="")
@@ -195,11 +317,14 @@ def main():
         generic_append(args)
         return
     try:
-        claude_hook()
+        if args.cmd == "claude-prompt":
+            claude_prompt()
+        elif args.cmd == "claude-hook":
+            claude_hook()
+        else:
+            claude_worker(args.payload)
     except Exception:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(os.path.join(STATE_DIR, "errors.log"), "a") as f:
-            f.write(f"{now_iso()} {args.cmd}\n{traceback.format_exc()}\n")
+        log_error(args.cmd)
 
 
 if __name__ == "__main__":
