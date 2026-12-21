@@ -42,6 +42,7 @@ declare -A OPENCODE_SYMLINKS=(
     ["$HOME/.config/opencode/skills/test-coverage/SKILL.md"]="files/home/.config/opencode/skills/test-coverage/SKILL.md"
     ["$HOME/.config/opencode/opencode-model-router.overrides.jsonc"]="files/home/.config/opencode/opencode-model-router.overrides.jsonc"
     ["$HOME/.config/opencode/cli.json"]="files/home/.config/opencode/cli.json"
+    ["$HOME/.config/opencode/plugins/ai-journal"]="files/home/.config/opencode/plugins/ai-journal"
 )
 
 declare -A LOCAL_BIN_SYMLINKS=(
