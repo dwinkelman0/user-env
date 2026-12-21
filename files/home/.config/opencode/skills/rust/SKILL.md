@@ -13,29 +13,41 @@ Build command-line interfaces with the `clap` crate (derive API where practical)
 
 ## Prefer imports over fully qualified names
 
-Strongly avoid fully qualified names in code. Import with `use` and refer to items by their short name: `use std::fmt::Debug;` and then just `Debug`; `use tokio::sync::mpsc::channel;` and then just `channel`.
-
-Only fall back to a fully qualified path when it genuinely decreases ambiguity, e.g. two in-scope items clash after import, or the qualified form makes a call site meaningfully clearer.
+Import with `use` and refer to items by their short name (`use std::fmt::Debug;` then just `Debug`). Use a fully qualified path only to disambiguate — two in-scope items clash after import, or the qualified form makes a call site meaningfully clearer.
 
 ## Prefer functional style over imperative
 
-Favor iterators and combinators (`map`, `filter`, `fold`, `collect`, closures) over explicit mutable loops and accumulators. Reserve imperative loops for cases that are genuinely clearer that way.
+Favor iterators and combinators (`map`, `filter`, `fold`, `collect`) over explicit mutable loops and accumulators. Reserve imperative loops for cases that are genuinely clearer that way.
+
+## Async
+
+Tokio is the default async runtime. Do not hand-roll executors or pick async-std.
+
+## No unsafe
+
+- Do not use `unsafe` blocks or functions.
+- Escape hatch: only when an external API forces it, with explicit user or maintainer justification and a `// SAFETY:` comment stating the invariants that make the operation sound.
+
+OK — a `// SAFETY:` comment naming the invariant (e.g. the pointer came from `Box::into_raw` and is not aliased) above a forced block.
+
+Not OK — `unsafe` to dodge the borrow checker or paper over a mismatched API.
 
 ## Idiomatic Rust
 
-Avoid bare `.unwrap()` outside tests; prefer `?`. When a panic is genuinely the behavior you want, use `expect` with a message that explains why it can't happen.
+- Use `?` for fallible code; `expect` with a message when a panic is genuinely the intended behavior. `unwrap()` is for tests only.
+- Combinator rule: use `map` / `and_then` / `ok_or` / `?` when only one side (Ok/Err or Some/None) needs handling beyond a one-liner; use an exhaustive `match` when both sides carry real logic.
 
-Use `let-else` to bind and bail early, and `if let` / `match` instead of defensive nesting.
+OK — `let id = row.ok_or_else(|| ParseError::new(input))?;` handles only the missing case.
 
-Borrow by default: take `&str` / `&[T]` parameters rather than owned types, and clone only when independent ownership is truly required.
+Not OK — a manual `match` whose `Err` arm is the only real logic wrapped around a trivially-mapped `Ok`.
 
-Prefer `Option`/`Result` combinators (`map`, `and_then`, `ok_or`, `filter_map`) over manual `match` where they read clearly.
-
-Instead of lambdas like `|obj| obj.into()` or `|x| x.method()`, prefer just a function reference like `Into::into()` or `MyStruct::method()`.
+- Use `let-else` to bind and bail early; use `if let` / `match` instead of defensive nesting.
+- Borrow by default: take `&str` / `&[T]` parameters rather than owned types; clone only when independent ownership is truly required.
+- Prefer a function reference (`Into::into`, `MyStruct::method`) over a forwarding lambda like `|x| x.into()`.
 
 ## Dependencies
 
-Use `serde` (derive `Serialize`/`Deserialize`) for any serialization or deserialization need. Never hand-write JSON parsing.
+Use `serde` (derive `Serialize`/`Deserialize`) for any serialization or deserialization. Never hand-write JSON parsing.
 
 ## Observability
 
@@ -44,3 +56,15 @@ Use `tracing` (spans, field recording) instead of `println!` for behavior you'll
 ## Error handling
 
 If the errors are well-defined and demanded by the domain, model them with an error enum (e.g. `thiserror`-derived). Otherwise — for file IO, network, tokio, and other off-the-shelf failures — use `anyhow::Result`. Don't invent enums around errors you don't control.
+
+## Project hygiene
+
+- Rust repos should carry git hooks for fmt/clippy; the git-hooks skill owns the hook semantics and scripts.
+- Rust specifics: `cargo fmt` on pre-commit (autofix), `cargo clippy --all-targets -- -D warnings` on pre-push.
+- Code must be `cargo fmt` clean and clippy-warning-free; run both before finishing.
+
+## Gotchas
+
+- `unwrap()` only in tests — reach for `?`, or `expect` with a why-it-can't-fail message.
+- Fully qualified paths are a disambiguation tool, not a style — default to `use` plus short names.
+- Iterator chains: break into named steps once they exceed ~3 transformations or need side effects mid-chain.

@@ -5,7 +5,15 @@ description: Unit and integration test coverage principles. Load when writing, r
 
 # Test Coverage
 
-Complements the coding skill's test-coverage section: be stingy, match the phase, and spend coverage where breakage is likely or costly.
+Be stingy with coverage: skip tests for simple code with a high probability of working — a passing test there documents nothing you could not verify by reading the code. Spend coverage where breakage is likely or costly, and bind each test tightly to the unit it tests.
+
+## Match the phase, not your appetite
+
+Effort scales with a codebase's maturity:
+
+- Phase 1 (early): a handful of medium-complexity tests that exercise the happy path and prove the core pieces wire together.
+- Phase 2 (starting to lock down): high-complexity, integrative tests that cover interactions across modules.
+- Phase 3 (mature): cover every little edge case, including error paths and boundary conditions.
 
 ## Skip trivial and transparent code
 
@@ -29,9 +37,9 @@ Not OK — asserting the exact wording of a user-facing message that churns week
 
 ## Cover hot and warm branches only
 
-- Give each core concern light, non-redundant class coverage: one test per behavior, no overlapping tests that fail for the same reason.
-- Cover hot branches (the paths production takes most) and warm branches (likely failure modes, meaningful alternatives) by default.
-- Skip cold edges unless the phase demands it: mature codebases cover every edge case, early ones cover the happy path plus wiring.
+- Cover hot branches (the paths production takes most) and warm branches (likely failure modes, meaningful alternatives); skip cold edges unless the phase demands it.
+- When coverage is scarce, prioritize paths your change touched, then user-facing and error paths, then the rest.
+- One test per behavior; no overlapping tests that fail for the same reason.
 
 OK — `parse_input` tests for the happy path, one malformed input, and one boundary value.
 
@@ -42,3 +50,9 @@ Not OK — ten near-identical parametrizations of the same malformed-input path.
 - Apply the same principles at integration scope: test likely-to-break seams (schema migrations, API contracts, queue and job wiring) and hot-path end-to-end flows.
 - Prefer one test proving the pieces wire together over many tests re-proving unit-covered logic through the full stack.
 - Avoid drowning in low-value tests for low-value or low-probability failure modes; delete integration tests that only ever fail for the same reason as a cheaper unit test.
+
+## Gotchas
+
+- Do not test framework or library code; test your code's contract with it.
+- A flaky test is telling you something: fix it or delete it, never paper over it with retries.
+- Test behavior and contracts, not implementation details; use the assumptions section to decide what deserves pinning.

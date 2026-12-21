@@ -1,9 +1,15 @@
 ---
 name: rework
-description: Code refactoring goals and patterns. Load when refactoring, cleaning up, or restructuring code.
+description: Code refactoring goals and patterns. Load when refactoring, cleaning up, restructuring code, or removing dead code — even for prompts that never say refactor, like 'clean this up'.
 ---
 
 # Rework
+
+Load the coding skill too — it governs scope and naming; use this skill only for deliberate restructuring.
+
+## Preserve behavior
+
+- A rework changes structure, not behavior: run the existing tests before and after the rework, and require identical results.
 
 ## Correct abstraction boundaries
 
@@ -33,24 +39,24 @@ Not OK — `// Changed to retry 3 times`, `// Refactored for cleanup`, `// Updat
 ## Reuse at N=3, or N=2 with a compelling reason
 
 - Extract a shared helper on the third duplication (N=3).
-- At N=2, extract only with a compelling reason: the logic is subtle, error-prone, or certain to spread.
+- At N=2, extract only with a compelling reason: the logic is subtle, the copies must stay in sync, or the duplication is certain to spread.
 - Name the helper after what it means, not after the two call sites it happens to serve.
 
 ## Reduce conditional logic
 
 - Replace flag parameters and `if/else` chains with separate functions, polymorphism, or lookup tables where they clarify intent.
-- Flatten nesting with early returns instead of deeply nested branches.
+- Use guard clauses and early returns for preconditions and error exits; when both branches are real outcomes, use `if-else` (the coding skill's rule).
 - Prefer exhaustive handling (match/switch with no default-swallowing) over chains of loosely related conditions.
 
 OK — two small functions, `render_empty` and `render_rows`, instead of one function switching on `is_empty` throughout.
 
 Not OK — a boolean parameter that toggles half the behavior of a function.
 
-## Single-concern classes
+## Single-concern units
 
-- Each class or module owns one concern; split it when it accumulates unrelated responsibilities.
-- Group methods by the state they share; disjoint state is a signal to split.
-- Keep public surface minimal: expose what callers need, hide the rest.
+- Each module, class, or function owns one concern; split it when it accumulates unrelated responsibilities.
+- Group functions by the state they share; disjoint state is a signal to split.
+- Keep the public surface minimal: expose what callers need, hide the rest.
 
 ## Delete dead code paths
 
@@ -63,3 +69,10 @@ Not OK — a boolean parameter that toggles half the behavior of a function.
 - Choose straightforward code a new reader can follow over a compact trick.
 - Avoid metaprogramming, implicit magic, and overloaded meanings when a plain function or explicit argument works.
 - Cleverness must pay for itself in a measurable reduction of real duplication or risk; otherwise spell it out.
+
+## Gotchas
+
+- N=2 extraction needs a compelling reason you can name out loud — subtle, must-stay-in-sync, or certain-to-spread duplication — not just "it appears twice".
+- Do not rewrite or reflow comments in code you are not otherwise changing.
+- Mechanical renames and reformatting are not rework; do not reach for this skill for them.
+- If a test fails after a rework, either the rework changed behavior (fix the code) or the test pinned the old structure (update it deliberately) — never silently bend the test to match.
