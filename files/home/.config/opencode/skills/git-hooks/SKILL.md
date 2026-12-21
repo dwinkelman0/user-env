@@ -5,11 +5,18 @@ description: Installing and maintaining version-controlled git hooks (.hooks/ sy
 
 # Git hooks
 
+## Prefer hook-kit
+
+- Default to hook-kit for `hk`-based gates: add it as a submodule at `vendor/hook-kit`, pin the manifest at `vendor/hk/manifest.toml`, and add a project `hk.pkl` amending `./vendor/hook-kit/pkl/shared.pkl`; run `vendor/hook-kit/install-hk.sh` to install.
+- When `vendor/hook-kit` is present in the project, load and follow its vendored `adding-hooks` skill for usage.
+- The hand-rolled `.hooks/` symlinked scripts below are the fallback when hook-kit doesn't fit — not the default.
+- Keep the gate semantics below (pre-commit: autofix + errors; pre-push: warnings-as-errors + tests) as the target semantics the hook-kit config must express.
+
 ## Pattern & layout
 
 - Hooks live in the repo under `.hooks/`: executable `pre-commit` and `pre-push`, plus optional helpers (`.hooks/*.sh` / `*.py`) and `run-tests.sh`; the directory is version-controlled like any other source.
 - They are installed by symlinking each hook into `.git/hooks/` with a relative target (`.git/hooks/pre-commit -> ../../.hooks/pre-commit`), so the checked-in file is always what runs — no copies to keep in sync.
-- Install (and refresh after edits) with this skill's `scripts/install-hooks.sh [repo-root]`. The script lives in this skill, not in the target repo: invoke it by absolute or skill-relative path resolved from this skill's base directory. Default root is the toplevel of the repo containing cwd.
+- Install (and refresh after edits) with this skill's `scripts/install-hooks.sh [repo-root]` — hook-kit projects install via `vendor/hook-kit/install-hk.sh` instead. The script lives in this skill, not in the target repo: invoke it by absolute or skill-relative path resolved from this skill's base directory. Default root is the toplevel of the repo containing cwd.
 - The installer chmod +xes the repo hook files, refreshes symlinks idempotently, refuses to clobber a real (non-symlink) file in `.git/hooks/`, and reports missing suggested tools.
 - Prerequisites: git; per-language tools below. A missing tool is warned about and its check skipped — never a silent pass — so list prerequisites in the repo README and let the installer report gaps.
 

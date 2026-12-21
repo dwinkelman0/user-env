@@ -35,6 +35,7 @@ Not OK — creating `~/.config/opencode/skills/foo/SKILL.md` directly, or adding
 - V2 wiring: `ctx.session.hook("prompt", handler)` intercepts prompts; `ctx.event.subscribe({ types: [...], signal })` streams events — subscribe inside `setup` and abort the signal in the returned cleanup function.
 - `ctx.session.context()` returns messages without parts; accumulate assistant text from `session.text.ended` / part-level events when message bodies are needed.
 - In one-shot CLI runs the process can exit milliseconds after setup: use `spawnSync` for writes that must land before exit; async `spawn` output can be lost.
+- For git hooks in projects, use hook-kit instead of hand-rolling `.hooks/` scripts or installing `hk` ad hoc: submodule at `vendor/hook-kit`, project `hk.pkl` amending `./vendor/hook-kit/pkl/shared.pkl` (manifest `vendor/hk/manifest.toml`), installed via `vendor/hook-kit/install-hk.sh`; vendoring projects expose the `adding-hooks` skill.
 
 ## Skills workflow
 

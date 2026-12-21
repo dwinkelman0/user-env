@@ -59,7 +59,7 @@ If the errors are well-defined and demanded by the domain, model them with an er
 
 ## Project hygiene
 
-- Rust repos should carry git hooks for fmt/clippy; the git-hooks skill owns the hook semantics and scripts.
+- Rust repos should carry git hooks for fmt/clippy; the git-hooks skill owns the hook semantics and scripts (preferably through hook-kit: `vendor/hook-kit` submodule + `hk.pkl` shared gates).
 - Rust specifics: `cargo fmt` on pre-commit (autofix), `cargo clippy --all-targets -- -D warnings` on pre-push.
 - Code must be `cargo fmt` clean and clippy-warning-free; run both before finishing.
 
