@@ -50,6 +50,11 @@ import "hk:/Builtins.pkl"
 // instead of hk's default fail-fast abort
 fail_fast = false
 
+// Skip hook-kit's shared shell-format step: the consumer shell steps below
+// already own shfmt ("shell" in check/pre-push, "shellcheck" in pre-commit),
+// so the shared step would run shfmt a second time in check/pre-commit.
+skip_steps = List("shell-format")
+
 hooks {
   ["check"] {
     steps {
