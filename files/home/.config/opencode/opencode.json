@@ -5,6 +5,11 @@
     "/Users/dwinkelman/.config/opencode/plugins/ai-journal"
   ],
   "lsp": true,
+  "agents": {
+    "explore": {
+      "model": "opencode-go/deepseek-v4.1-flash"
+    }
+  },
   "permissions": [
     {
       "action": "edit",
