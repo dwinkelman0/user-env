@@ -13,7 +13,7 @@
     {
       "action": "edit",
       "resource": "~/.config/opencode/*",
-      "effect": "ask"
+      "effect": "deny"
     },
     {
       "action": "edit",
@@ -23,6 +23,21 @@
     {
       "action": "read",
       "resource": "*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "~/.config/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "/private/var/folders/**/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "/private/var/folders/**/opencode/*",
       "effect": "allow"
     },
     {
@@ -92,7 +107,152 @@
     },
     {
       "action": "external_directory",
+      "resource": "~/.config/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "external_directory",
       "resource": "/tmp/*",
+      "effect": "allow"
+    },
+    {
+      "action": "external_directory",
+      "resource": "/private/var/folders/**/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "~/.config/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.config/*",
+      "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "~/.config/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "~/.local/bin/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.local/bin/*",
+      "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "~/.local/bin/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "~/.zshrc",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.zshrc",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.vimrc",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.vimrc",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.tmux.conf",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.tmux.conf",
+      "effect": "deny"
+    },
+    {
+      "action": "read",
+      "resource": "~/.local/share/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.local/share/opencode/*",
+      "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "~/.local/share/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "~/.cache/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.cache/opencode/*",
+      "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "~/.cache/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "/Library/Application Support/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "/Library/Application Support/opencode/*",
+      "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "/Library/Application Support/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "/etc/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "/etc/opencode/*",
+      "effect": "deny"
+    },
+    {
+      "action": "external_directory",
+      "resource": "/etc/opencode/*",
+      "effect": "allow"
+    },
+    {
+      "action": "read",
+      "resource": "~/.claude/*",
+      "effect": "allow"
+    },
+    {
+      "action": "edit",
+      "resource": "~/.claude/*",
+      "effect": "ask"
+    },
+    {
+      "action": "external_directory",
+      "resource": "~/.claude/*",
       "effect": "allow"
     }
   ],
