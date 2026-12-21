@@ -2,11 +2,11 @@
   "presets": {
     "go": {
       "fast": {
-        "model": "opencode-go/muse-ember-1.1",
+        "model": "opencode-go/qwen3.8-flash",
         "costRatio": 1
       },
       "medium": {
-        "model": "opencode-go/glm-5.3",
+        "model": "opencode-go/muse-ember-1.1",
         "costRatio": 3
       },
       "heavy": {
