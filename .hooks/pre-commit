@@ -1,49 +1,297 @@
-#!/bin/bash
-set -euo pipefail
+#!/usr/bin/env bash
+# Version-controlled pre-commit hook for user-env.
+#
+# Install (fresh clones): ln -sfn ../../.hooks/pre-commit .git/hooks/pre-commit
+#
+# Policy:
+#   - Operates on STAGED files only (added/copied/modified; deletions ignored).
+#   - Auto-formats files in place, then re-stages every file a formatter changed.
+#   - Lints after formatting; exits 1 on remaining lint/format ERRORS.
+#     Warning-level findings pass here and are enforced by .hooks/pre-push.
+#   - Missing tools print "warning: <tool> not found, skipping <check>" to
+#     stderr and the check is skipped (or falls back where noted) — never silent.
+#
+# Helpers are located via `git rev-parse --show-toplevel` because this hook is
+# reached through a symlink from .git/hooks/, so $0-relative paths are wrong.
+set -uo pipefail
 
-# Auto-format staged JSON files (jq canonical output) before commit.
-# If any file needed reformatting, re-stage it and abort the commit so the
-# author can review the formatter's changes before committing.
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  printf 'pre-commit: cannot find repo root\n' >&2
+  exit 1
+}
+cd "$REPO_ROOT" || exit 1
 
-GREY='\033[90m'
-GREEN='\033[92m'
-YELLOW='\033[93m'
-RED='\033[91m'
-RESET='\033[0m'
+# Baseline ruff ruleset for this repo's gates, pinned inline at each call site
+# via `ruff check --isolated --select E4,E7,E9,F`. The maintainer's global
+# ~/.config/ruff selects extended rules (BLE/S/TRY/PLW) that ai-journal does
+# not pass yet; --isolated bypasses all discovered/user config so the gate is
+# deterministic on every machine. Extend the selection as the code is cleaned
+# up.
 
-log()   { printf "${GREY}%s${RESET}\n" "$1"; }
-ok()    { printf "${GREEN}%s${RESET}\n" "$1"; }
-warn()  { printf "${YELLOW}%s${RESET}\n" "$1" >&2; }
-err()   { printf "${RED}%s${RESET}\n" "$1" >&2; }
+fail=0
+note() { printf 'pre-commit: %s\n' "$*" >&2; }
+missing() { printf 'warning: %s not found, skipping %s\n' "$1" "$2" >&2; }
 
-changed=0
+# --- staged files (NUL-delimited to survive any filename) --------------------
+staged=()
+while IFS= read -r -d '' f; do
+  staged+=("$f")
+done < <(git diff --cached --name-only --diff-filter=ACM -z)
 
-for file in $(git diff --cached --name-only --diff-filter=ACM -- '*.json'); do
-    [[ -f "$file" ]] || continue
-
-    before="$(cat "$file")"
-    if jq --compact-output '.' "$file" >/dev/null 2>&1; then
-        # canonicalize (2-space pretty-print matching jq default)
-        jq '.' "$file" > "$file.tmp" && mv "$file.tmp" "$file"
-    else
-        err "error: $file is not valid JSON; skipping autoformat"
-        continue
-    fi
-
-    if [[ "$(cat "$file")" != "$before" ]]; then
-        git add "$file"
-        changed=1
-        warn "reformatted: $file"
-    else
-        log "already formatted: $file"
-    fi
-done
-
-if [[ $changed -eq 1 ]]; then
-    err ""
-    err "JSON files were autoformatted and re-staged."
-    err "Review the changes and commit again."
-    exit 1
+if [ ${#staged[@]} -eq 0 ]; then
+  note "no staged files to check"
+  exit 0
 fi
 
-ok "JSON formatting up to date"
+# --- helpers -----------------------------------------------------------------
+hash_of() { git hash-object -- "$1"; }
+
+restage_if_changed() {  # $1=file  $2=hash before formatting
+  local now
+  now="$(hash_of "$1")" || return 0
+  if [ "$now" != "$2" ]; then
+    git add -- "$1" || fail=1
+    note "re-staged formatted: $1"
+  fi
+}
+
+shebang_of() { head -n 1 "$1" 2>/dev/null; }
+
+is_bash_file() {  # *.sh, or extensionless with a bash shebang (.local/bin/*)
+  case "$1" in
+    *.sh) return 0 ;;
+  esac
+  case "$(shebang_of "$1")" in
+    '#!/usr/bin/env bash'*|'#!/bin/bash'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_python_file() {  # *.py, or extensionless with a python3 shebang (ai-journal)
+  case "$1" in
+    *.py) return 0 ;;
+  esac
+  case "$(shebang_of "$1")" in
+    '#!'*python3*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+py_syntax_check() {  # compile() only — never writes __pycache__ into the repo
+  python3 -c 'import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+compile(src, sys.argv[1], "exec")' "$1" >/dev/null 2>&1
+}
+
+node_js_check() {  # $1 = .ts/.js file — node parses TS via type stripping
+  local out
+  if out="$(node --check "$1" 2>&1)"; then
+    return 0
+  fi
+  printf 'pre-commit: %s\n' "$out" >&2
+  return 1
+}
+
+# --- gates -------------------------------------------------------------------
+
+shell_gate() {  # $1 = bash file
+  local f="$1" before
+  if command -v shfmt >/dev/null 2>&1; then
+    before="$(hash_of "$f")"
+    if shfmt -w "$f"; then
+      restage_if_changed "$f" "$before"
+    else
+      note "shfmt could not parse $f (format gate failed)"
+      fail=1
+    fi
+  else
+    missing shfmt "shell format for $f"
+  fi
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck --severity=error -- "$f" || fail=1
+  else
+    missing shellcheck "shell lint for $f"
+  fi
+}
+
+zsh_gate() {  # $1 = files/home/.zshrc
+  # shfmt has no zsh dialect, so no format step; shellcheck runs in bash mode
+  # per repo policy (this file parses clean as bash today).
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck --shell=bash --severity=error -- "$1" || fail=1
+  else
+    missing shellcheck "lint for $1 (zsh, checked as bash)"
+  fi
+}
+
+py_gate() {  # $1 = python file
+  local f="$1" before
+  if command -v ruff >/dev/null 2>&1; then
+    before="$(hash_of "$f")"
+    if ! ruff format "$f"; then
+      note "ruff format failed on $f"
+      fail=1
+    fi
+    ruff check --isolated --select E4,E7,E9,F --fix "$f"
+    if ! ruff check --isolated --select E4,E7,E9,F "$f"; then
+      note "ruff: remaining lint errors in $f"
+      fail=1
+    fi
+    restage_if_changed "$f" "$before"
+  else
+    missing ruff "python format+lint for $f; using python3 syntax fallback"
+    if ! py_syntax_check "$f"; then
+      note "python syntax error in $f"
+      fail=1
+    fi
+  fi
+}
+
+json_gate() {  # $1 = .json file — canonical 2-space, key order preserved
+  local f="$1" before tmp
+  before="$(hash_of "$f")"
+  if command -v jq >/dev/null 2>&1; then
+    tmp="$(mktemp)" || { note "mktemp failed"; fail=1; return; }
+    if jq . "$f" > "$tmp" 2>/dev/null; then
+      mv "$tmp" "$f"
+      restage_if_changed "$f" "$before"
+    else
+      rm -f "$tmp"
+      note "invalid JSON: $f"
+      fail=1
+    fi
+  else
+    # Fallback: python3 json (2-space indent, key order preserved).
+    missing jq "JSON format for $f; using python3 json fallback"
+    if python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    data = json.load(fh)
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(data, indent=2) + "\n")' "$f"; then
+      restage_if_changed "$f" "$before"
+    else
+      note "invalid JSON: $f"
+      fail=1
+    fi
+  fi
+}
+
+# JSONC: validated only — deliberately not auto-formatted, because jq/python
+# json would strip the // comments. Lint = parses as JSON after removing
+# full-line // comments (inline comments are not part of this JSONC style).
+jsonc_gate() {  # $1 = .jsonc file
+  if ! python3 -c 'import json, re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+stripped = "\n".join(re.sub(r"^\s*//.*$", "", ln) for ln in src.splitlines())
+try:
+    json.loads(stripped)
+except ValueError as exc:
+    print("invalid JSONC: %s: %s" % (sys.argv[1], exc), file=sys.stderr)
+    sys.exit(1)' "$1"; then
+    fail=1
+  fi
+}
+
+# TOML: none tracked today (future-proof). taplo formats when present;
+# otherwise validation falls back to python3 tomllib (3.11+).
+toml_gate() {  # $1 = .toml file
+  local f="$1" before
+  before="$(hash_of "$f")"
+  if command -v taplo >/dev/null 2>&1; then
+    if taplo fmt "$f"; then
+      restage_if_changed "$f" "$before"
+    else
+      note "taplo fmt failed on $f"
+      fail=1
+    fi
+  elif python3 -c 'import tomllib' >/dev/null 2>&1; then
+    missing taplo "TOML format for $f; validating with python3 tomllib only"
+    if ! python3 -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    tomllib.load(fh)' "$f"; then
+      note "invalid TOML: $f"
+      fail=1
+    fi
+  else
+    missing taplo "TOML format for $f"
+    missing "python3 tomllib" "TOML validation for $f"
+  fi
+}
+
+# Markdown: trim trailing whitespace only; never rewrap prose.
+md_gate() {  # $1 = .md file
+  local f="$1" before trim
+  trim="$REPO_ROOT/.hooks/trim_trailing_ws.py"
+  if [ -x "$trim" ]; then
+    before="$(hash_of "$f")"
+    if "$trim" "$f"; then
+      restage_if_changed "$f" "$before"
+    else
+      note "trim helper failed on $f"
+      fail=1
+    fi
+  else
+    missing ".hooks/trim_trailing_ws.py" "trailing-whitespace fix for $f"
+  fi
+}
+
+ts_gate() {  # $1 = .ts/.tsx/.js/.mjs file
+  local f="$1" before
+  if command -v prettier >/dev/null 2>&1; then
+    before="$(hash_of "$f")"
+    if prettier --write "$f"; then
+      restage_if_changed "$f" "$before"
+    else
+      note "prettier failed on $f"
+      fail=1
+    fi
+    if [ ! -f .prettierrc ] && [ ! -f .prettierrc.json ] && [ ! -f prettier.config.mjs ]; then
+      note "prettier: no repo config found, using prettier defaults for $f"
+    fi
+  else
+    missing prettier "format for $f; using node --check syntax lint"
+    node_js_check "$f" || fail=1
+  fi
+}
+
+# YAML: none tracked today. Validated via python3 yaml when available.
+yaml_gate() {  # $1 = .yml/.yaml file
+  if python3 -c 'import yaml' >/dev/null 2>&1; then
+    if ! python3 -c 'import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as fh:
+    yaml.safe_load(fh)' "$1"; then
+      note "invalid YAML: $1"
+      fail=1
+    fi
+  else
+    missing "python3 yaml module" "YAML validation for $1"
+  fi
+}
+
+# --- dispatch ----------------------------------------------------------------
+
+for f in ${staged[@]+"${staged[@]}"}; do
+  [ -f "$f" ] || continue
+  case "$f" in
+    *.json) json_gate "$f" ;;
+    *.jsonc) jsonc_gate "$f" ;;
+    *.toml) toml_gate "$f" ;;
+    *.md) md_gate "$f" ;;
+    *.py) py_gate "$f" ;;
+    *.ts|*.tsx|*.js|*.mjs) ts_gate "$f" ;;
+    *.yml|*.yaml) yaml_gate "$f" ;;
+    files/home/.zshrc) zsh_gate "$f" ;;
+    *)
+      if is_bash_file "$f"; then
+        shell_gate "$f"
+      elif is_python_file "$f"; then
+        py_gate "$f"
+      fi
+      ;;
+  esac
+done
+
+if [ "$fail" -ne 0 ]; then
+  note "FAILED: fix the errors above, then re-stage and commit again"
+fi
+exit "$fail"

@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# Version-controlled pre-push hook for user-env.
+#
+# Install (fresh clones): ln -sfn ../../.hooks/pre-push .git/hooks/pre-push
+#
+# Policy (stricter than .hooks/pre-commit):
+#   - Checks WORKING-TREE tracked files (git ls-files): format CHECK only,
+#     no in-place fixes and no re-staging.
+#   - Lints with warnings treated as errors (shellcheck --severity=warning,
+#     ruff/format checkers fail on any finding).
+#   - Runs .hooks/run-tests.sh if present.
+#   - Missing tools print "warning: <tool> not found, skipping <check>" to
+#     stderr and the check is skipped (or falls back where noted) — never silent.
+#
+# Helpers are located via `git rev-parse --show-toplevel` because this hook is
+# reached through a symlink from .git/hooks/, so $0-relative paths are wrong.
+set -uo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  printf 'pre-push: cannot find repo root\n' >&2
+  exit 1
+}
+cd "$REPO_ROOT" || exit 1
+
+# Baseline ruff ruleset for this repo's gates — pinned inline via
+# `ruff check --isolated --select E4,E7,E9,F` (see .hooks/pre-commit).
+
+fail=0
+note() { printf 'pre-push: %s\n' "$*" >&2; }
+missing() { printf 'warning: %s not found, skipping %s\n' "$1" "$2" >&2; }
+
+# --- tracked files (NUL-delimited to survive any filename) -------------------
+tracked=()
+while IFS= read -r -d '' f; do
+  tracked+=("$f")
+done < <(git ls-files -z)
+
+if [ ${#tracked[@]} -eq 0 ]; then
+  note "no tracked files; nothing to check"
+  exit 0
+fi
+
+# --- helpers -----------------------------------------------------------------
+shebang_of() { head -n 1 "$1" 2>/dev/null; }
+
+is_bash_file() {  # *.sh, or extensionless with a bash shebang (.local/bin/*)
+  case "$1" in
+    *.sh) return 0 ;;
+  esac
+  case "$(shebang_of "$1")" in
+    '#!/usr/bin/env bash'*|'#!/bin/bash'*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_python_file() {  # *.py, or extensionless with a python3 shebang (ai-journal)
+  case "$1" in
+    *.py) return 0 ;;
+  esac
+  case "$(shebang_of "$1")" in
+    '#!'*python3*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+py_syntax_check() {  # compile() only — never writes __pycache__ into the repo
+  python3 -c 'import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+compile(src, sys.argv[1], "exec")' "$1" >/dev/null 2>&1
+}
+
+node_js_check() {  # $1 = .ts/.js file — node parses TS via type stripping
+  local out
+  if out="$(node --check "$1" 2>&1)"; then
+    return 0
+  fi
+  printf 'pre-push: %s\n' "$out" >&2
+  return 1
+}
+
+# --- check-mode gates ---------------------------------------------------------
+
+shell_check() {  # $1 = bash file — format diff check + warnings-as-errors lint
+  local out rc
+  if command -v shfmt >/dev/null 2>&1; then
+    out="$(shfmt -d "$1" 2>&1)"
+    rc=$?
+    if [ -n "$out" ]; then
+      printf 'pre-push: shfmt check failed for %s (formatting diff):\n%s\n' "$1" "$out" >&2
+      fail=1
+    elif [ "$rc" -ne 0 ]; then
+      note "shfmt could not parse $1 (format check failed)"
+      fail=1
+    fi
+  else
+    missing shfmt "shell format check for $1"
+  fi
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck --severity=warning -- "$1" || fail=1
+  else
+    missing shellcheck "shell lint for $1"
+  fi
+}
+
+zsh_check() {  # $1 = files/home/.zshrc — bash mode, warnings as errors
+  if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck --shell=bash --severity=warning -- "$1" || fail=1
+  else
+    missing shellcheck "lint for $1 (zsh, checked as bash)"
+  fi
+}
+
+py_check() {  # $1 = python file — check only, no fixes
+  if command -v ruff >/dev/null 2>&1; then
+    ruff format --check "$1" || fail=1
+    ruff check --isolated --select E4,E7,E9,F "$1" || fail=1
+  else
+    missing ruff "python format+lint for $1; using python3 syntax fallback"
+    if ! py_syntax_check "$1"; then
+      note "python syntax error in $1"
+      fail=1
+    fi
+  fi
+}
+
+json_check() {  # $1 = .json file — validity only, never rewritten
+  if command -v jq >/dev/null 2>&1; then
+    if ! jq . "$1" >/dev/null 2>&1; then
+      note "invalid JSON: $1"
+      fail=1
+    fi
+  else
+    missing jq "JSON validation for $1; using python3 json fallback"
+    if ! python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    json.load(fh)' "$1" >/dev/null 2>&1; then
+      note "invalid JSON: $1"
+      fail=1
+    fi
+  fi
+}
+
+# JSONC: validated only; deliberately not auto-formatted (jq/python json
+# would strip the // comments). Lint = parses as JSON after removing
+# full-line // comments (inline comments are not part of this JSONC style).
+jsonc_check() {  # $1 = .jsonc file
+  if ! python3 -c 'import json, re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+stripped = "\n".join(re.sub(r"^\s*//.*$", "", ln) for ln in src.splitlines())
+try:
+    json.loads(stripped)
+except ValueError as exc:
+    print("invalid JSONC: %s: %s" % (sys.argv[1], exc), file=sys.stderr)
+    sys.exit(1)' "$1"; then
+    fail=1
+  fi
+}
+
+# TOML: none tracked today (future-proof).
+toml_check() {  # $1 = .toml file
+  if command -v taplo >/dev/null 2>&1; then
+    taplo fmt --check "$1" || fail=1
+  elif python3 -c 'import tomllib' >/dev/null 2>&1; then
+    missing taplo "TOML format check for $1; validating with python3 tomllib only"
+    if ! python3 -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    tomllib.load(fh)' "$1" >/dev/null 2>&1; then
+      note "invalid TOML: $1"
+      fail=1
+    fi
+  else
+    missing taplo "TOML check for $1"
+    missing "python3 tomllib" "TOML validation for $1"
+  fi
+}
+
+# Markdown: trailing whitespace check only — never rewritten on push.
+md_check() {  # $1 = .md file
+  local trimmer
+  trimmer="$REPO_ROOT/.hooks/trim_trailing_ws.py"
+  if [ -x "$trimmer" ]; then
+    "$trimmer" --check "$1" || fail=1
+  else
+    missing ".hooks/trim_trailing_ws.py" "trailing-whitespace check for $1"
+  fi
+}
+
+ts_check() {  # $1 = .ts/.tsx/.js/.mjs file
+  if command -v prettier >/dev/null 2>&1; then
+    prettier --check "$1" || fail=1
+  else
+    missing prettier "format check for $1; using node --check syntax lint"
+    node_js_check "$1" || fail=1
+  fi
+}
+
+# YAML: none tracked today. Validated via python3 yaml when available.
+yaml_check() {  # $1 = .yml/.yaml file
+  if python3 -c 'import yaml' >/dev/null 2>&1; then
+    if ! python3 -c 'import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as fh:
+    yaml.safe_load(fh)' "$1" >/dev/null 2>&1; then
+      note "invalid YAML: $1"
+      fail=1
+    fi
+  else
+    missing "python3 yaml module" "YAML validation for $1"
+  fi
+}
+
+# --- dispatch ----------------------------------------------------------------
+
+for f in ${tracked[@]+"${tracked[@]}"}; do
+  [ -f "$f" ] || continue
+  case "$f" in
+    *.json) json_check "$f" ;;
+    *.jsonc) jsonc_check "$f" ;;
+    *.toml) toml_check "$f" ;;
+    *.md) md_check "$f" ;;
+    *.py) py_check "$f" ;;
+    *.ts|*.tsx|*.js|*.mjs) ts_check "$f" ;;
+    *.yml|*.yaml) yaml_check "$f" ;;
+    files/home/.zshrc) zsh_check "$f" ;;
+    *)
+      if is_bash_file "$f"; then
+        shell_check "$f"
+      elif is_python_file "$f"; then
+        py_check "$f"
+      fi
+      ;;
+  esac
+done
+
+# --- tests -------------------------------------------------------------------
+if [ -x "$REPO_ROOT/.hooks/run-tests.sh" ]; then
+  note "running .hooks/run-tests.sh"
+  "$REPO_ROOT/.hooks/run-tests.sh" || fail=1
+else
+  missing ".hooks/run-tests.sh" "tests"
+fi
+
+if [ "$fail" -ne 0 ]; then
+  note "FAILED: resolve the issues above, then push again"
+fi
+exit "$fail"

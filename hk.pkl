@@ -1,0 +1,616 @@
+// hk configuration for user-env — replaces the legacy .hooks/pre-commit and
+// .hooks/pre-push shell hooks as the gate (those scripts remain in-tree,
+// unmodified, as the parity reference for this migration).
+//
+// Schema note: this file is written against the hk version pinned in
+// vendor/hk/manifest.toml and installed by vendor/hook-kit/install-hk.sh. The
+// vendored binary is the schema lock: when the manifest pin is upgraded,
+// re-validate this file with `vendor/hk/bin/hk validate` before committing.
+// It amends hook-kit's shared steps library (rustfmt, canonical JSON, pkl
+// formatting, taplo TOML, ruff Python, shellcheck) and adds the project
+// gates below.
+//
+// Hook semantics (mirrors the legacy hooks):
+//   check      — check-only, no writes, warnings count as errors.
+//   pre-commit — fix + stage (shellcheck at severity=error).
+//   pre-push   — check-only, warnings count as errors, then run-tests.sh.
+//
+// Known deviations from the legacy hooks, all structural to hk:
+//   - hk matches files by glob only; it cannot read shebangs, so
+//     extensionless bash/python scripts (files/home/.local/bin/*, e.g.
+//     ai-journal, opencode-cost) get no per-language gate here, where the
+//     legacy hooks gated them by shebang. Mitigation: run-tests.sh (run by
+//     the pre-push tests step) still syntax-checks ai-journal and the
+//     .hooks/*.sh helpers.
+//   - Missing tools print a warning and skip (or fall back) via shell
+//     conditionals inside each command, matching the legacy policy. Where hk
+//     itself hard-fails and no conditional is possible, the step notes it.
+//   - The rustfmt step is parity-plus: the legacy hooks had no rust gate (no
+//     *.rs files were tracked at migration time); hk adds one via Builtins.
+//   - On a failed pre-commit run, hk leaves the fixes made by failed steps
+//     in the worktree unstaged, where the legacy hooks re-staged every fixed
+//     file immediately. Net outcome is the same: the commit is blocked either
+//     way, and the next successful commit stages the formatted blobs.
+//   - pre-push file selection is push-range based (a first push selects the
+//     whole tree), where the legacy pre-push checked all tracked files on
+//     every push — pre-existing drift outside the pushed range is not
+//     re-flagged here.
+//   - `hk fix` is intentionally not defined; the fix+stage flow is git commit
+//     (pre-commit), matching the legacy setup.
+//
+// Pkl string note: hk's pkl evaluates escape sequences inside """ strings, so
+// every literal backslash a step command must pass through to the shell
+// (printf "\n", python "\n"/regex "\s") is written doubled here.
+
+amends "./vendor/hook-kit/pkl/shared.pkl"
+
+import "hk:/Builtins.pkl"
+
+// legacy parity: run every step and report all findings in one pass
+// instead of hk's default fail-fast abort
+fail_fast = false
+
+hooks {
+  ["check"] {
+    steps {
+      ["json"] = new Step {
+        glob = List("**/*.json")
+        // validity only — never rewritten in check mode (legacy json_check)
+        check =
+          """
+          if command -v jq >/dev/null 2>&1; then
+            jq . {{files}} >/dev/null || exit 1
+            exit 0
+          fi
+          printf 'warning: jq not found, using python3 json fallback\\n' >&2
+          python3 -c 'import json, sys
+          for f in sys.argv[1:]:
+              with open(f, encoding="utf-8") as fh:
+                  json.load(fh)' {{files}} || exit 1
+          """
+      }
+      ["jsonc"] = new Step {
+        glob = List("**/*.jsonc")
+        // validate-only both hooks: full-line // comments are stripped, then
+        // strict JSON parse; never auto-formatted (would strip the comments)
+        check =
+          """
+          python3 -c 'import json, re, sys
+          bad = 0
+          for f in sys.argv[1:]:
+              src = open(f, encoding="utf-8").read()
+              stripped = "\\n".join(re.sub(r"^\\s*//.*$", "", ln) for ln in src.splitlines())
+              try:
+                  json.loads(stripped)
+              except ValueError as exc:
+                  print("invalid JSONC: %s: %s" % (f, exc), file=sys.stderr)
+                  bad = 1
+          sys.exit(bad)' {{files}} || exit 1
+          """
+      }
+      ["toml"] = new Step {
+        glob = List("**/*.toml")
+        // taplo fmt --check; taplo absent -> tomllib validate only
+        check =
+          """
+          if command -v taplo >/dev/null 2>&1; then
+            taplo fmt --check {{files}} || exit 1
+            exit 0
+          fi
+          if python3 -c 'import tomllib' >/dev/null 2>&1; then
+            printf 'warning: taplo not found, validating TOML with python3 tomllib only\\n' >&2
+            python3 -c 'import sys, tomllib
+          for f in sys.argv[1:]:
+              with open(f, "rb") as fh:
+                  tomllib.load(fh)' {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: taplo not found, skipping TOML format\\n' >&2
+          printf 'warning: python3 tomllib not found, skipping TOML validation\\n' >&2
+          """
+      }
+      ["md"] = new Step {
+        glob = List("**/*.md")
+        // trailing-whitespace check only — never rewritten in check mode
+        check = "./.hooks/trim_trailing_ws.py --check {{files}}"
+      }
+      ["python"] = new Step {
+        glob = List("**/*.py")
+        // ruff format --check + ruff check (no --fix); ruff absent -> syntax
+        check =
+          """
+          if command -v ruff >/dev/null 2>&1; then
+            rc=0
+            ruff format --check {{files}} || rc=1
+            ruff check --isolated --select E4,E7,E9,F {{files}} || rc=1
+            exit "$rc"
+          fi
+          printf 'warning: ruff not found, using python3 syntax fallback\\n' >&2
+          python3 -c 'import sys
+          rc = 0
+          for f in sys.argv[1:]:
+              try:
+                  compile(open(f, encoding="utf-8").read(), f, "exec")
+              except SyntaxError as exc:
+                  print("python syntax error: %s: %s" % (f, exc), file=sys.stderr)
+                  rc = 1
+          sys.exit(rc)' {{files}}
+          """
+      }
+      ["rust"] = Builtins.rustfmt
+      ["ts_js"] = new Step {
+        glob = List("**/*.{js,ts,tsx,mjs}")
+        // prettier --check; prettier absent -> node --check syntax fallback
+        check =
+          """
+          if command -v prettier >/dev/null 2>&1; then
+            prettier --check {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: prettier not found, using node --check syntax fallback\\n' >&2
+          rc=0
+          for f in {{files}}; do
+            node --check "$f" || rc=1
+          done
+          exit "$rc"
+          """
+      }
+      ["yaml"] = new Step {
+        glob = List("**/*.{yml,yaml}")
+        // validate-only both hooks; missing yaml module -> warn and skip
+        check =
+          """
+          if python3 -c 'import yaml' >/dev/null 2>&1; then
+            python3 -c 'import sys, yaml
+          for f in sys.argv[1:]:
+              with open(f, encoding="utf-8") as fh:
+                  yaml.safe_load(fh)' {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: python3 yaml module not found, skipping YAML validation\\n' >&2
+          """
+      }
+      ["shell"] = new Step {
+        glob = List("**/*.sh")
+        // pre-push/check gate: format diff check + warnings-as-errors lint
+        check =
+          """
+          rc=0
+          if command -v shfmt >/dev/null 2>&1; then
+            shfmt -d {{files}} || rc=1
+          else
+            printf 'warning: shfmt not found, skipping shell format check\\n' >&2
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=warning {{files}} || rc=1
+          else
+            printf 'warning: shellcheck not found, skipping shell lint\\n' >&2
+          fi
+          exit "$rc"
+          """
+      }
+      ["zshrc"] = new Step {
+        glob = List("files/home/.zshrc")
+        // zsh parsed as bash per repo policy; warnings count as errors here
+        check =
+          """
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --shell=bash --severity=warning {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: shellcheck not found, skipping lint for files/home/.zshrc (zsh, checked as bash)\\n' >&2
+          """
+      }
+    }
+  }
+  ["pre-commit"] {
+    fix = true
+    stage = true
+    steps {
+      ["json"] = new Step {
+        glob = List("**/*.json")
+        // fix: jq canonical rewrite loop; python3 json fallback when jq
+        // missing. Invalid JSON fails and installs nothing for that file.
+        fix =
+          """
+          if command -v jq >/dev/null 2>&1; then
+            rc=0
+            for f in {{files}}; do
+              tmp=$(mktemp) || { printf 'mktemp failed\\n' >&2; rc=1; continue; }
+              if jq . "$f" >"$tmp" 2>/dev/null; then
+                mv "$tmp" "$f"
+              else
+                rm -f "$tmp"
+                printf 'invalid JSON: %s\\n' "$f" >&2
+                rc=1
+              fi
+            done
+            exit "$rc"
+          fi
+          printf 'warning: jq not found, using python3 json fallback\\n' >&2
+          python3 -c 'import json, sys
+          for f in sys.argv[1:]:
+              with open(f, encoding="utf-8") as fh:
+                  data = json.load(fh)
+              with open(f, "w", encoding="utf-8") as fh:
+                  fh.write(json.dumps(data, indent=2) + "\\n")' {{files}} || exit 1
+          """
+        // check: validity only
+        check =
+          """
+          if command -v jq >/dev/null 2>&1; then
+            jq . {{files}} >/dev/null || exit 1
+            exit 0
+          fi
+          printf 'warning: jq not found, using python3 json fallback\\n' >&2
+          python3 -c 'import json, sys
+          for f in sys.argv[1:]:
+              with open(f, encoding="utf-8") as fh:
+                  json.load(fh)' {{files}} || exit 1
+          """
+      }
+      ["jsonc"] = new Step {
+        glob = List("**/*.jsonc")
+        // validate-only: no fix, check runs in fix mode too
+        check =
+          """
+          python3 -c 'import json, re, sys
+          bad = 0
+          for f in sys.argv[1:]:
+              src = open(f, encoding="utf-8").read()
+              stripped = "\\n".join(re.sub(r"^\\s*//.*$", "", ln) for ln in src.splitlines())
+              try:
+                  json.loads(stripped)
+              except ValueError as exc:
+                  print("invalid JSONC: %s: %s" % (f, exc), file=sys.stderr)
+                  bad = 1
+          sys.exit(bad)' {{files}} || exit 1
+          """
+      }
+      ["toml"] = new Step {
+        glob = List("**/*.toml")
+        // fix: taplo fmt; taplo absent -> tomllib validate only
+        fix =
+          """
+          if command -v taplo >/dev/null 2>&1; then
+            taplo fmt {{files}} || exit 1
+            exit 0
+          fi
+          if python3 -c 'import tomllib' >/dev/null 2>&1; then
+            printf 'warning: taplo not found, validating TOML with python3 tomllib only\\n' >&2
+            python3 -c 'import sys, tomllib
+          for f in sys.argv[1:]:
+              with open(f, "rb") as fh:
+                  tomllib.load(fh)' {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: taplo not found, skipping TOML format\\n' >&2
+          printf 'warning: python3 tomllib not found, skipping TOML validation\\n' >&2
+          """
+        check =
+          """
+          if command -v taplo >/dev/null 2>&1; then
+            taplo fmt --check {{files}} || exit 1
+            exit 0
+          fi
+          if python3 -c 'import tomllib' >/dev/null 2>&1; then
+            printf 'warning: taplo not found, validating TOML with python3 tomllib only\\n' >&2
+            python3 -c 'import sys, tomllib
+          for f in sys.argv[1:]:
+              with open(f, "rb") as fh:
+                  tomllib.load(fh)' {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: taplo not found, skipping TOML format\\n' >&2
+          printf 'warning: python3 tomllib not found, skipping TOML validation\\n' >&2
+          """
+      }
+      ["md"] = new Step {
+        glob = List("**/*.md")
+        // fix: trim trailing whitespace only; never rewrap prose
+        fix = "./.hooks/trim_trailing_ws.py {{files}}"
+        check = "./.hooks/trim_trailing_ws.py --check {{files}}"
+      }
+      ["python"] = new Step {
+        glob = List("**/*.py")
+        // fix: ruff format + ruff check --fix + re-check without --fix
+        // (the re-check decides failure; --fix failures are tolerated the
+        // same way the legacy hook tolerated them). ruff absent -> syntax.
+        fix =
+          """
+          if command -v ruff >/dev/null 2>&1; then
+            rc=0
+            ruff format {{files}} || rc=1
+            ruff check --isolated --select E4,E7,E9,F --fix {{files}} || true
+            ruff check --isolated --select E4,E7,E9,F {{files}} || rc=1
+            exit "$rc"
+          fi
+          printf 'warning: ruff not found, using python3 syntax fallback\\n' >&2
+          python3 -c 'import sys
+          rc = 0
+          for f in sys.argv[1:]:
+              try:
+                  compile(open(f, encoding="utf-8").read(), f, "exec")
+              except SyntaxError as exc:
+                  print("python syntax error: %s: %s" % (f, exc), file=sys.stderr)
+                  rc = 1
+          sys.exit(rc)' {{files}}
+          """
+        check =
+          """
+          if command -v ruff >/dev/null 2>&1; then
+            rc=0
+            ruff format --check {{files}} || rc=1
+            ruff check --isolated --select E4,E7,E9,F {{files}} || rc=1
+            exit "$rc"
+          fi
+          printf 'warning: ruff not found, using python3 syntax fallback\\n' >&2
+          python3 -c 'import sys
+          rc = 0
+          for f in sys.argv[1:]:
+              try:
+                  compile(open(f, encoding="utf-8").read(), f, "exec")
+              except SyntaxError as exc:
+                  print("python syntax error: %s: %s" % (f, exc), file=sys.stderr)
+                  rc = 1
+          sys.exit(rc)' {{files}}
+          """
+      }
+      ["rust"] = Builtins.rustfmt
+      ["ts_js"] = new Step {
+        glob = List("**/*.{js,ts,tsx,mjs}")
+        // fix: prettier --write; prettier absent -> node --check syntax
+        fix =
+          """
+          if command -v prettier >/dev/null 2>&1; then
+            prettier --write {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: prettier not found, using node --check syntax fallback\\n' >&2
+          rc=0
+          for f in {{files}}; do
+            node --check "$f" || rc=1
+          done
+          exit "$rc"
+          """
+        check =
+          """
+          if command -v prettier >/dev/null 2>&1; then
+            prettier --check {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: prettier not found, using node --check syntax fallback\\n' >&2
+          rc=0
+          for f in {{files}}; do
+            node --check "$f" || rc=1
+          done
+          exit "$rc"
+          """
+      }
+      ["yaml"] = new Step {
+        glob = List("**/*.{yml,yaml}")
+        // validate-only: no fix; check runs in fix mode too; missing yaml
+        // module -> warn and skip (legacy parity)
+        check =
+          """
+          if python3 -c 'import yaml' >/dev/null 2>&1; then
+            python3 -c 'import sys, yaml
+          for f in sys.argv[1:]:
+              with open(f, encoding="utf-8") as fh:
+                  yaml.safe_load(fh)' {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: python3 yaml module not found, skipping YAML validation\\n' >&2
+          """
+      }
+      // Named "shellcheck" to override hook-kit's shared shellcheck step in
+      // this hook: shared check-only shellcheck runs at default (warning)
+      // severity, which would fail pre-commit on warnings. Here warnings
+      // pass; they fail on pre-push via the "shell" step there.
+      ["shellcheck"] = new Step {
+        glob = List("**/*.sh")
+        // pre-commit gate: fix formatting in place, lint errors only
+        // (warnings pass here and fail on pre-push — per-hook severity)
+        fix =
+          """
+          rc=0
+          if command -v shfmt >/dev/null 2>&1; then
+            shfmt -w {{files}} || rc=1
+          else
+            printf 'warning: shfmt not found, skipping shell format\\n' >&2
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=error {{files}} || rc=1
+          else
+            printf 'warning: shellcheck not found, skipping shell lint\\n' >&2
+          fi
+          exit "$rc"
+          """
+        check =
+          """
+          rc=0
+          if command -v shfmt >/dev/null 2>&1; then
+            shfmt -d {{files}} || rc=1
+          else
+            printf 'warning: shfmt not found, skipping shell format check\\n' >&2
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=warning {{files}} || rc=1
+          else
+            printf 'warning: shellcheck not found, skipping shell lint\\n' >&2
+          fi
+          exit "$rc"
+          """
+      }
+      ["zshrc"] = new Step {
+        glob = List("files/home/.zshrc")
+        // check-only both hooks (no formatter for zsh); pre-commit lints at
+        // severity=error — a separate step from the pre-push severity=warning
+        // one, deliberately not shared
+        check =
+          """
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --shell=bash --severity=error {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: shellcheck not found, skipping lint for files/home/.zshrc (zsh, checked as bash)\\n' >&2
+          """
+      }
+    }
+  }
+  ["pre-push"] {
+    steps {
+      ["json"] = new Step {
+        glob = List("**/*.json")
+        check =
+          """
+          if command -v jq >/dev/null 2>&1; then
+            jq . {{files}} >/dev/null || exit 1
+            exit 0
+          fi
+          printf 'warning: jq not found, using python3 json fallback\\n' >&2
+          python3 -c 'import json, sys
+          for f in sys.argv[1:]:
+              with open(f, encoding="utf-8") as fh:
+                  json.load(fh)' {{files}} || exit 1
+          """
+      }
+      ["jsonc"] = new Step {
+        glob = List("**/*.jsonc")
+        check =
+          """
+          python3 -c 'import json, re, sys
+          bad = 0
+          for f in sys.argv[1:]:
+              src = open(f, encoding="utf-8").read()
+              stripped = "\\n".join(re.sub(r"^\\s*//.*$", "", ln) for ln in src.splitlines())
+              try:
+                  json.loads(stripped)
+              except ValueError as exc:
+                  print("invalid JSONC: %s: %s" % (f, exc), file=sys.stderr)
+                  bad = 1
+          sys.exit(bad)' {{files}} || exit 1
+          """
+      }
+      ["toml"] = new Step {
+        glob = List("**/*.toml")
+        check =
+          """
+          if command -v taplo >/dev/null 2>&1; then
+            taplo fmt --check {{files}} || exit 1
+            exit 0
+          fi
+          if python3 -c 'import tomllib' >/dev/null 2>&1; then
+            printf 'warning: taplo not found, validating TOML with python3 tomllib only\\n' >&2
+            python3 -c 'import sys, tomllib
+          for f in sys.argv[1:]:
+              with open(f, "rb") as fh:
+                  tomllib.load(fh)' {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: taplo not found, skipping TOML format\\n' >&2
+          printf 'warning: python3 tomllib not found, skipping TOML validation\\n' >&2
+          """
+      }
+      ["md"] = new Step {
+        glob = List("**/*.md")
+        check = "./.hooks/trim_trailing_ws.py --check {{files}}"
+      }
+      ["python"] = new Step {
+        glob = List("**/*.py")
+        check =
+          """
+          if command -v ruff >/dev/null 2>&1; then
+            rc=0
+            ruff format --check {{files}} || rc=1
+            ruff check --isolated --select E4,E7,E9,F {{files}} || rc=1
+            exit "$rc"
+          fi
+          printf 'warning: ruff not found, using python3 syntax fallback\\n' >&2
+          python3 -c 'import sys
+          rc = 0
+          for f in sys.argv[1:]:
+              try:
+                  compile(open(f, encoding="utf-8").read(), f, "exec")
+              except SyntaxError as exc:
+                  print("python syntax error: %s: %s" % (f, exc), file=sys.stderr)
+                  rc = 1
+          sys.exit(rc)' {{files}}
+          """
+      }
+      ["rust"] = Builtins.rustfmt
+      ["ts_js"] = new Step {
+        glob = List("**/*.{js,ts,tsx,mjs}")
+        check =
+          """
+          if command -v prettier >/dev/null 2>&1; then
+            prettier --check {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: prettier not found, using node --check syntax fallback\\n' >&2
+          rc=0
+          for f in {{files}}; do
+            node --check "$f" || rc=1
+          done
+          exit "$rc"
+          """
+      }
+      ["yaml"] = new Step {
+        glob = List("**/*.{yml,yaml}")
+        check =
+          """
+          if python3 -c 'import yaml' >/dev/null 2>&1; then
+            python3 -c 'import sys, yaml
+          for f in sys.argv[1:]:
+              with open(f, encoding="utf-8") as fh:
+                  yaml.safe_load(fh)' {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: python3 yaml module not found, skipping YAML validation\\n' >&2
+          """
+      }
+      ["shell"] = new Step {
+        glob = List("**/*.sh")
+        check =
+          """
+          rc=0
+          if command -v shfmt >/dev/null 2>&1; then
+            shfmt -d {{files}} || rc=1
+          else
+            printf 'warning: shfmt not found, skipping shell format check\\n' >&2
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=warning {{files}} || rc=1
+          else
+            printf 'warning: shellcheck not found, skipping shell lint\\n' >&2
+          fi
+          exit "$rc"
+          """
+      }
+      ["zshrc"] = new Step {
+        glob = List("files/home/.zshrc")
+        check =
+          """
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --shell=bash --severity=warning {{files}} || exit 1
+            exit 0
+          fi
+          printf 'warning: shellcheck not found, skipping lint for files/home/.zshrc (zsh, checked as bash)\\n' >&2
+          """
+      }
+      ["tests"] = new Step {
+        glob = List("**/*")
+        // run once for the whole push; {{files}} deliberately absent so the
+        // suite is invoked a single time, not per file (legacy pre-push runs
+        // .hooks/run-tests.sh exactly once)
+        check =
+          """
+          if [ -x ./.hooks/run-tests.sh ]; then
+            exec ./.hooks/run-tests.sh
+          fi
+          printf 'warning: .hooks/run-tests.sh not found, skipping tests\\n' >&2
+          """
+      }
+    }
+  }
+}

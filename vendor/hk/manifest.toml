@@ -1,0 +1,19 @@
+# Vendored hk binary pin — tracked, project-owned.
+#
+# Usage: run `vendor/hk/install.sh` after cloning (add `--install-hooks` to
+# also wire hk as this repo's git hooks). The installer downloads the exact
+# tarball pinned below, verifies its sha256, and installs the binary to
+# vendor/hk/bin/hk, which is per-machine and git-ignored.
+#
+# To upgrade hk: update `version`, `asset`, `url`, and `sha256` (digest from
+# the GitHub release assets API), then re-run vendor/hk/install.sh. The
+# vendored binary defines the schema that hk.pkl is written against, so after
+# upgrading re-validate hk.pkl with `vendor/hk/bin/hk check`.
+
+name = "hk"
+version = "2.18.0"
+target = "aarch64-apple-darwin"
+asset = "hk-aarch64-apple-darwin.tar.gz"
+url = "https://github.com/jdx/hk/releases/download/v2.18.0/hk-aarch64-apple-darwin.tar.gz"
+sha256 = "89beae745e524c261604c859eee0e90cff079dd5642dd89d71422eea5c5daa01"
+binary = "hk"
