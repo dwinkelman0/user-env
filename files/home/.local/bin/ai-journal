@@ -12,8 +12,8 @@ where role is:
     user               the user's message, verbatim
     assistant          a short assistant reply, verbatim (or the start of a
                        long one whose summarization failed)
-    assistant_summary  a long assistant reply, reduced to a sentence or two
-                       by a cheap model
+    assistant_summary  a long assistant reply, summarized by a cheap model
+                        (brief for routine turns, fuller when it explains)
     note               anything piped in through `append`
 Tool calls, tool results and thinking are left out.
 
@@ -63,18 +63,28 @@ MODEL = os.environ.get("AI_JOURNAL_MODEL") or "haiku"
 # hooks. This variable marks it so the hook ignores it instead of recursing.
 CHILD_ENV = "AI_JOURNAL_CHILD"
 SUMMARIZE_OVER = 300  # chars; shorter assistant replies are kept verbatim
-FALLBACK_CHARS = 300  # if summarizing fails, keep this much of the reply
+FALLBACK_CHARS = 800  # if summarizing fails, keep this much of the reply
 CONTEXT_CHARS = 2000  # how much of the user's message the summarizer sees
 SUMMARY_TIMEOUT = 120  # seconds
+# The summarizer prompt's user-message prefix. A turn whose user text starts
+# with it came from the journal's own summarizer and must not be re-summarized.
+CONTEXT_MARKER = "USER MESSAGE (context only):"
 
 SUMMARY_SYSTEM_PROMPT = """\
-You write one line of context for the user's personal journal. The journal
-records the user's own thoughts as they have them; the AI assistant's replies
-are only there so the user's next message makes sense when read back later.
-You get the user's message and the assistant's reply. In one or two short
-sentences, say what the reply concluded, found, did or proposed. Leave out
-detail, reasoning, caveats and formatting. Write in the assistant's voice
-(e.g. "Found X; suggests Y"), no preamble. Output only that line."""
+You summarize the AI assistant's reply for the user's personal journal, so the
+user can later recall what was learned or decided. You get the user's message
+(for context only) and the assistant's reply (condense this). Scale detail to
+the turn: if the user mainly gave an instruction or task, write 1-3 sentences
+on the outcome - what was done, found or proposed. If the user asked a
+question or the reply explains something, preserve the substance: lead with
+the main answer or conclusion, then the key supporting points, and keep
+important names, numbers, terms, file paths, identifiers and quoted
+conclusions verbatim when they carry meaning; include caveats or alternatives
+mentioned. An explanation deserves a short paragraph (typically 3-6
+sentences, roughly 300-900 characters for a substantial one) - never compress
+it into a vague one-liner. Write in the assistant's voice, no preamble (no
+"Summary:", no "The assistant..."), no meta-commentary about summarizing.
+Output only the summary text."""
 
 
 def now_iso():
@@ -88,14 +98,44 @@ def log_error(where):
 
 
 def append_records(records):
-    """Append records to the journal with a single locked O_APPEND write."""
+    """Append records to the journal with a single locked write.
+
+    Exact duplicates (same session, role, ts and text; cwd/harness ignored)
+    are dropped, both against lines already in the journal and within the
+    batch itself, so concurrent writers cannot double-journal a turn.
+    """
     if not records:
         return
     os.makedirs(os.path.dirname(JOURNAL), exist_ok=True)
-    data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
-    fd = os.open(JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    fd = os.open(JOURNAL, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        seen = set()
+        try:
+            # The journal is personal-scale; read it whole under the lock.
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue  # keep unparseable lines, just don't index them
+                    if isinstance(entry, dict):
+                        seen.add((entry.get("session"), entry.get("role"),
+                                  entry.get("ts"), entry.get("text")))
+        except OSError:
+            pass
+        fresh = []
+        batched = set()
+        for rec in records:
+            key = (rec.get("session"), rec.get("role"), rec.get("ts"), rec.get("text"))
+            if key in seen or key in batched:
+                continue
+            batched.add(key)
+            fresh.append(rec)
+        if not fresh:
+            return
+        data = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in fresh)
         os.write(fd, data.encode("utf-8"))
     finally:
         os.close(fd)
@@ -103,12 +143,8 @@ def append_records(records):
 
 # --- Summarization ----------------------------------------------------------
 
-def summarize(user_text, reply):
+def summarize_claude(prompt):
     """Condense one assistant reply with `claude -p`. Returns None on failure."""
-    prompt = (
-        f"USER MESSAGE (context only):\n{user_text[:CONTEXT_CHARS]}\n\n"
-        f"ASSISTANT REPLY (condense this):\n{reply}"
-    )
     result = subprocess.run(
         [
             "claude", "-p",
@@ -132,6 +168,40 @@ def summarize(user_text, reply):
     return summary
 
 
+def summarize_opencode(prompt):
+    """Condense one assistant reply with `opencode run`. Returns None on failure.
+
+    Runs detached from any journaling: AI_JOURNAL_CHILD=1 makes this script's
+    own opencode hooks ignore the summarizer session, so it never journals
+    itself. Uses `opencode --standalone` for a private throwaway server.
+    """
+    result = subprocess.run(
+        ["opencode", "--standalone", "run", prompt],
+        capture_output=True,
+        text=True,
+        timeout=SUMMARY_TIMEOUT,
+        env={**os.environ, CHILD_ENV: "1"},
+        cwd=HOME,
+    )
+    summary = result.stdout.strip()
+    if result.returncode != 0 or not summary:
+        raise RuntimeError(f"opencode run exited {result.returncode}")
+    return summary
+
+
+def summarize(user_text, reply):
+    """Condense one assistant reply: `claude -p`, opencode fallback. Raises on failure."""
+    prompt = (
+        f"{CONTEXT_MARKER}\n{user_text[:CONTEXT_CHARS]}\n\n"
+        f"ASSISTANT REPLY (condense this):\n{reply}"
+    )
+    try:
+        return summarize_claude(prompt)
+    except Exception:
+        pass  # e.g. claude not logged in here; fall through to opencode
+    return summarize_opencode(prompt)
+
+
 def condense_turns(records, keep_user):
     """Turn transcript records into one assistant entry per turn.
 
@@ -148,12 +218,20 @@ def condense_turns(records, keep_user):
         rec = dict(pending[-1])
         rec["text"] = "\n\n".join(r["text"] for r in pending)
         if len(rec["text"]) > SUMMARIZE_OVER:
-            try:
-                rec["text"] = summarize(last_user, rec["text"])
-                rec["role"] = "assistant_summary"
-            except Exception:
-                log_error("summarize (kept start of reply)")
-                rec["text"] = rec["text"][:FALLBACK_CHARS] + "…"
+            if last_user.startswith(CONTEXT_MARKER):
+                # Recursion guard: this turn came from the journal's own
+                # summarizer session (dispatch-shaped user text). Never spawn
+                # another summarizer; keep the reply, truncated if very long.
+                if len(rec["text"]) > FALLBACK_CHARS:
+                    rec["text"] = rec["text"][:FALLBACK_CHARS] + "…"
+            else:
+                try:
+                    rec["text"] = summarize(last_user, rec["text"])
+                    rec["role"] = "assistant_summary"
+                except Exception:
+                    log_error("summarize (kept start of reply)")
+                    full = rec["text"]
+                    rec["text"] = full[:FALLBACK_CHARS] + ("…" if len(full) > FALLBACK_CHARS else "")
         out.append(rec)
         pending.clear()
 
