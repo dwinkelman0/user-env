@@ -10,10 +10,38 @@ import * as path from "node:path";
 const STATE_FILE = path.join(homedir(), ".local/state/ai-journal/opencode-plugin-state.json");
 const DEDUPE_MS = 2000;
 const MAX_IDS = 300;
+// The journal binary's summarizer spawns standalone opencode servers with
+// AI_JOURNAL_CHILD=1 in their environment; those servers are fresh processes
+// that inherit it, so any process carrying the variable must never journal.
+// Their prompts are recognizable by the dispatch prefix the summarizer builds.
+const CHILD_ENV = "AI_JOURNAL_CHILD";
+const CONTEXT_MARKER = "USER MESSAGE (context only):";
+// Top-level sessions run the primary agents; these names only ever identify
+// subagent children. Skipped only when the agent field is present.
+const SUBAGENT_AGENTS = new Set(["explore", "fast", "medium", "heavy", "general"]);
+
+const isJournalChild = () => Boolean(process.env[CHILD_ENV]);
+const isSummarizerText = (text) =>
+  typeof text === "string" && text.startsWith(CONTEXT_MARKER);
+const isChildSession = (session) => {
+  if (!session || typeof session !== "object") return false;
+  const parent = session.parentID ?? session.parentId ?? session.parent?.id;
+  return typeof parent === "string" && parent.length > 0;
+};
+const isSubagentSession = (session) => {
+  const agent = session?.agent;
+  return typeof agent === "string" && SUBAGENT_AGENTS.has(agent.toLowerCase());
+};
+// A session we never journal: a child of another session, or one running a
+// subagent-only agent.
+const skipSession = (session) => isChildSession(session) || isSubagentSession(session);
 
 export default {
   id: "ai-journal",
   async setup(ctx) {
+    // A standalone summarizer server inherits AI_JOURNAL_CHILD=1 from the
+    // journal binary: install no hooks and subscribe to nothing at all.
+    if (isJournalChild()) return () => {};
     const bin =
       ctx?.options?.journalBin || ctx?.options?.journal || path.join(homedir(), ".local/bin/ai-journal");
 
@@ -96,14 +124,19 @@ export default {
       }
     }
 
-    // Session lookup with a cache populated only by successful fetches.
+    // Session lookup with a cache populated only by successful fetches, so a
+    // failed or missing lookup is retried on the next event instead of
+    // sticking as a cached null.
     const sessionCache = new Map();
     async function getSession(sessionID) {
       try {
         if (sessionCache.has(sessionID)) return sessionCache.get(sessionID);
-        const s = await ctx.session.get({ sessionID });
-        sessionCache.set(sessionID, s || null);
-        return s || null;
+        const raw = await ctx.session.get({ sessionID });
+        // Shape varies across versions: the session may be wrapped in a
+        // {session: {...}} envelope.
+        const s = raw?.session ?? raw ?? null;
+        if (s && typeof s === "object") sessionCache.set(sessionID, s);
+        return s;
       } catch {
         return null;
       }
@@ -123,9 +156,21 @@ export default {
 
     async function flush(sessionID) {
       try {
+        if (isJournalChild()) return; // summarizer child: never journal
         if (!sessionID) return;
         const session = await getSession(sessionID);
-        if (session && session.parentID) return; // child session: skip
+        if (skipSession(session)) return; // child/subagent session: skip
+        try {
+          // The event stream is server-wide: only flush sessions that belong
+          // to this instance. Skip only when both directory and project are
+          // known and both mismatch (worktree-safe); unknown means allow.
+          const locDir = ctx?.location?.directory;
+          const locProj = ctx?.location?.project?.id;
+          if (
+            session?.directory && locDir && session.directory !== locDir &&
+            session?.projectID && locProj && session.projectID !== locProj
+          ) return;
+        } catch {}
         let result = null;
         try {
           result = await ctx.session.context({ sessionID });
@@ -151,6 +196,19 @@ export default {
           norm.sort((a, b) => a.created - b.created);
         }
         const ids = norm.map((n) => (typeof n.id === "string" ? n.id : null));
+        // Merge persisted seen-ids (other processes may have flushed since).
+        try {
+          const raw = fs.readFileSync(STATE_FILE, "utf8");
+          const obj = JSON.parse(raw);
+          if (obj && typeof obj === "object" && Array.isArray(obj[sessionID])) {
+            let set = seen.get(sessionID);
+            if (!set) {
+              set = new Set();
+              seen.set(sessionID, set);
+            }
+            for (const v of obj[sessionID]) if (typeof v === "string") set.add(v);
+          }
+        } catch {}
         const seenSet = seen.get(sessionID) || new Set();
         const firstTime = !seen.has(sessionID);
         // On first sight of a session (e.g. after install/restart), never dump
@@ -174,6 +232,7 @@ export default {
         for (let i = startIdx; i < norm.length; i++) {
           const { info, parts, role, created } = norm[i];
           const id = ids[i];
+          if (id && seenSet.has(id)) continue; // already journaled by an earlier flush
           if (role !== "user" && role !== "assistant") {
             if (id) skippedIds.push(id);
             continue;
@@ -211,6 +270,10 @@ export default {
             if (id) skippedIds.push(id);
             continue;
           }
+          if (role === "user" && isSummarizerText(text)) {
+            if (id) skippedIds.push(id); // summarizer dispatch text: mark seen, don't send
+            continue;
+          }
           const rec = {
             sessionID,
             cwd: session?.directory || info?.path?.cwd || norm[i].item?.cwd || ctx?.location?.directory || "",
@@ -244,11 +307,13 @@ export default {
     try {
       await ctx.session.hook("prompt", async (event) => {
         try {
+          if (isJournalChild()) return; // summarizer child: never journal
           const sessionID = event?.sessionID;
           const text = event?.prompt?.text ?? event?.text;
           if (!sessionID || typeof text !== "string" || !text.trim()) return;
+          if (isSummarizerText(text)) return; // dispatch-shaped prompt: skip
           const session = await getSession(sessionID);
-          if (session && session.parentID) return;
+          if (skipSession(session)) return; // child/subagent session: skip
           const key = sessionID + "\n" + text;
           const now = Date.now();
           for (const [k, ts] of recentPrompts) {
