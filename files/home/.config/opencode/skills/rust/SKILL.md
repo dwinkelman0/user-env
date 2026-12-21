@@ -3,6 +3,8 @@ name: rust
 description: Rust style guide and conventions. Load when writing, editing, or reviewing Rust code.
 ---
 
+Note: also load the coding skill.
+
 # Rust Style
 
 ## Use Clap for CLIs
@@ -28,6 +30,8 @@ Use `let-else` to bind and bail early, and `if let` / `match` instead of defensi
 Borrow by default: take `&str` / `&[T]` parameters rather than owned types, and clone only when independent ownership is truly required.
 
 Prefer `Option`/`Result` combinators (`map`, `and_then`, `ok_or`, `filter_map`) over manual `match` where they read clearly.
+
+Instead of lambdas like `|obj| obj.into()` or `|x| x.method()`, prefer just a function reference like `Into::into()` or `MyStruct::method()`.
 
 ## Dependencies
 
