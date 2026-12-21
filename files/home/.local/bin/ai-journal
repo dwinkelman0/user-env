@@ -24,6 +24,12 @@ Usage:
         Claude Code Stop / SessionEnd hook. Hands the hook JSON to a detached
         background worker that journals the turn's assistant reply, so the
         session never waits on summarization.
+    ai-journal opencode-prompt
+        OpenCode user prompt hook. Journals the user's message at once.
+    ai-journal opencode-turn
+        OpenCode turn hook. Reads stdin as JSONL records for the current
+        turn and journals the assistant reply; the user record is kept only
+        when opencode-prompt never journaled it.
     ai-journal append [--harness NAME] [--session ID] [--cwd DIR]
         Generic adapter for any other tool. Reads stdin as JSONL records
         ({"role": ..., "text": ...}, other fields optional) or, if a line is
@@ -276,6 +282,101 @@ def claude_worker(payload):
         os.close(lock_fd)
 
 
+# --- OpenCode ---------------------------------------------------------------
+
+def opencode_prompt():
+    """User prompt hook: journal the user's message the moment it is sent.
+
+    Must print nothing: this hook's stdout is added to the model's context.
+    """
+    if os.environ.get(CHILD_ENV):
+        return
+    hook = json.load(sys.stdin)
+    raw_prompt = hook.get("prompt")
+    if isinstance(raw_prompt, dict):
+        prompt_text = raw_prompt.get("text", "")
+    elif isinstance(raw_prompt, str):
+        prompt_text = raw_prompt
+    else:
+        prompt_text = ""
+    text = hook.get("text") or prompt_text or ""
+    if not isinstance(text, str):
+        text = str(text)
+    if not text.strip():
+        return
+    session = hook.get("sessionID") or hook.get("session_id") or hook.get("session") or ""
+    cwd = hook.get("cwd") or hook.get("directory") or ""
+    # Prefix avoids clobbering Claude Code session markers. Sessions started
+    # before this hook existed have no marker, so the turn hook keeps taking
+    # their user messages from the turn records instead.
+    marker_dir = os.path.join(STATE_DIR, "prompt-hook-sessions")
+    os.makedirs(marker_dir, exist_ok=True)
+    open(os.path.join(marker_dir, f"opencode-{session or 'unknown'}"), "a").close()
+    append_records([{
+        "ts": now_iso(),
+        "harness": "opencode",
+        "session": session,
+        "cwd": cwd,
+        "role": "user",
+        "text": text,
+    }])
+
+
+def opencode_turn():
+    """Turn hook: journal the current turn's assistant reply from JSONL stdin.
+
+    Each stdin line is one JSON record (a user record for context followed
+    by assistant record(s)); blank, malformed, or textless lines are skipped.
+    The user record is journaled only when opencode-prompt never saw this
+    session's prompt.
+    """
+    raw_records = []
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        text = rec.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        raw_records.append(rec)
+    if not raw_records:
+        return
+    first_session = (
+        raw_records[0].get("sessionID")
+        or raw_records[0].get("session_id")
+        or raw_records[0].get("session")
+        or ""
+    )
+    first_cwd = raw_records[0].get("cwd") or raw_records[0].get("directory") or ""
+    records = []
+    for rec in raw_records:
+        records.append({
+            "ts": rec.get("ts") or now_iso(),
+            "harness": rec.get("harness") or "opencode",
+            "session": (
+                rec.get("sessionID")
+                or rec.get("session_id")
+                or rec.get("session")
+                or first_session
+            ),
+            "cwd": rec.get("cwd") or rec.get("directory") or first_cwd,
+            "role": rec.get("role") or "assistant",
+            "text": rec.get("text"),
+        })
+    session = records[0]["session"]
+    if session:
+        marker = os.path.join(STATE_DIR, "prompt-hook-sessions", f"opencode-{session}")
+        keep_user = not os.path.exists(marker)
+    else:
+        keep_user = True
+    append_records(condense_turns(records, keep_user=keep_user))
+
+
 # --- Generic ----------------------------------------------------------------
 
 def generic_append(args):
@@ -305,6 +406,8 @@ def main():
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("claude-prompt")
     sub.add_parser("claude-hook")
+    sub.add_parser("opencode-prompt")
+    sub.add_parser("opencode-turn")
     wp = sub.add_parser("claude-worker")
     wp.add_argument("payload")
     ap = sub.add_parser("append")
@@ -321,6 +424,10 @@ def main():
             claude_prompt()
         elif args.cmd == "claude-hook":
             claude_hook()
+        elif args.cmd == "opencode-prompt":
+            opencode_prompt()
+        elif args.cmd == "opencode-turn":
+            opencode_turn()
         else:
             claude_worker(args.payload)
     except Exception:
