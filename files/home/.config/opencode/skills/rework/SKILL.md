@@ -7,6 +7,8 @@ description: Code refactoring goals and patterns. Load when refactoring, cleanin
 
 Load the coding skill too — it governs scope and naming; use this skill only for deliberate restructuring.
 
+For fine-grained cleanup within or instead of a rework — narration comments, wrappers, dead code, generated prose — load unslop; it triggers more liberally. Rework handles structural change; unslop handles the slop around it.
+
 ## Preserve behavior
 
 - A rework changes structure, not behavior: run the existing tests before and after the rework, and require identical results.

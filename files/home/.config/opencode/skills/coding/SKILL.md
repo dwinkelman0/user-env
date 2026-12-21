@@ -60,4 +60,5 @@ For testing depth, phases, and what to test, follow the test-coverage skill.
 
 - Re-explaining clear code in comments wastes tokens; comment why, not what.
 - Do not opportunistically refactor adjacent code — load the rework skill for deliberate restructuring.
+- Do not run unslop-style cleanup while implementing new behavior — create first, uninhibited; unslop is a separate cleanup pass afterwards.
 - Unsure whether a guard is hypothetical? Check the callers and existing tests before adding it.
