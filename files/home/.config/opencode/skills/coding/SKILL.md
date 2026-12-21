@@ -40,7 +40,20 @@ Not OK — fallthrough hides the second path:
 
 - `if valid: return value / return default`
 
-## Test coverage
+# Practices
+
+Changes should reflect the scope and complexity of the task at hand.
+
+Do not opportunistically change or refactor unless doing so leads to a cleaner final result.
+
+Readability is the most important characteristic of well-written code.
+
+- Avoid long functions.
+- Use abstractions like traits and structs to clarify contract surfaces.
+- Do not re-explain clear code with comments. Use docstrings sparingly.
+- Do not proactively address hypothetical correctness concerns that are unlikely to surface in any practical usage, especially if there is no sensible recovery path or it results in redundant coverage. For example, checking that an array index is within bounds if the runtime will detect an out-of-bounds access anyway. Or, numeric overflow.
+
+# Test coverage
 
 Be stingy with test coverage. Skip tests for simple code with a high probability of working; a passing test there documents nothing you couldn't verify by reading the code. Effort scales with a codebase's maturity:
 
@@ -49,3 +62,5 @@ Be stingy with test coverage. Skip tests for simple code with a high probability
 - Phase 3 (mature): cover every little edge case, including error paths and boundary conditions.
 
 Match the phase, not your personal appetite for coverage.
+
+Tests should also bind tightly to the unit they are testing.
