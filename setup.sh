@@ -23,12 +23,14 @@ fi
 cd "$SCRIPT_DIR"
 cwd="$(pwd)"
 
+# shellcheck disable=SC2034 # consumed indirectly via install_symlinks nameref
 declare -A HOME_SYMLINKS=(
     ["$HOME/.vimrc"]="files/home/.vimrc"
     ["$HOME/.tmux.conf"]="files/home/.tmux.conf"
     ["$HOME/.zshrc"]="files/home/.zshrc"
 )
 
+# shellcheck disable=SC2034 # consumed indirectly via install_symlinks nameref
 declare -A OPENCODE_SYMLINKS=(
     ["$HOME/.config/opencode/AGENTS.md"]="files/home/.config/opencode/AGENTS.md"
     ["$HOME/.config/opencode/opencode.json"]="files/home/.config/opencode/opencode.json"
@@ -59,6 +61,7 @@ declare -A OPENCODE_SYMLINKS=(
     ["$HOME/.config/opencode/plugins/ai-journal"]="files/home/.config/opencode/plugins/ai-journal"
 )
 
+# shellcheck disable=SC2034 # consumed indirectly via install_symlinks nameref
 declare -A LOCAL_BIN_SYMLINKS=(
     ["$HOME/.local/bin/opencode-cost"]="files/home/.local/bin/opencode-cost"
     ["$HOME/.local/bin/tmux-colors"]="files/home/.local/bin/tmux-colors"
@@ -68,6 +71,7 @@ declare -A LOCAL_BIN_SYMLINKS=(
 # VS Code user keybindings. The repo copy is strict JSON (no comments).
 # It binds Ctrl+= to workbench.action.navigateForward, the opposite of
 # Ctrl+- (navigateBack).
+# shellcheck disable=SC2034 # consumed indirectly via install_symlinks nameref
 declare -A VSCODE_SYMLINKS=(
     ["$HOME/Library/Application Support/Code/User/keybindings.json"]="files/home/.config/vscode/keybindings.json"
 )
